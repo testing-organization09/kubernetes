@@ -372,7 +372,7 @@ users:
 			anonymous:      false,
 			wantErr:        false,
 			wantSecureCode: ptr.To(http.StatusOK),
-			wantPaths:      []string{"/configz", "/healthz", "/metrics"},
+			wantPaths:      []string{"/configz", "/healthz", "/livez", "/readyz", "/metrics"},
 		},
 	}
 	for _, tt := range tests {
