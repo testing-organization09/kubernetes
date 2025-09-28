@@ -17,6 +17,7 @@ limitations under the License.
 package statusz
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"math/rand"
@@ -28,6 +29,9 @@ import (
 	"k8s.io/component-base/compatibility"
 	"k8s.io/component-base/zpages/httputil"
 	"k8s.io/klog/v2"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	v1alpha1 "k8s.io/component-base/zpages/statusz/v1alpha1"
 )
 
 var (
@@ -41,7 +45,12 @@ var (
 	}
 )
 
-const DefaultStatuszPath = "/statusz"
+const (
+	DefaultStatuszPath = "/statusz"
+	StatuszKind        = "Statusz"
+	StatuszGroup       = "config.k8s.io"
+	StatuszVersion     = "v1alpha1"
+)
 
 const headerFmt = `
 %s statusz
@@ -54,7 +63,7 @@ type mux interface {
 
 type ListedPathsOption []string
 
-func NewRegistry(effectiveVersion compatibility.EffectiveVersion, opts ...func(*registry)) statuszRegistry {
+func NewRegistry(effectiveVersion compatibility.EffectiveVersion, opts ...Option) statuszRegistry {
 	r := &registry{effectiveVersion: effectiveVersion}
 	for _, opt := range opts {
 		opt(r)
@@ -69,25 +78,35 @@ func Install(m mux, componentName string, reg statuszRegistry) {
 
 func handleStatusz(componentName string, reg statuszRegistry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !httputil.AcceptableMediaType(r) {
-			http.Error(w, httputil.ErrUnsupportedMediaType.Error(), http.StatusNotAcceptable)
-			return
+		supportedMediaTypes := []string{
+			httputil.MediaTypeTextPlain,
+			httputil.MediaTypeApplicationJSON,
 		}
 
-		fmt.Fprintf(w, headerFmt, componentName)
-		data, err := populateStatuszData(reg, componentName)
+		mediaType, err := httputil.NegotiateMediaTypeWithVersion(r, supportedMediaTypes, StatuszVersion, StatuszGroup, StatuszKind)
 		if err != nil {
-			klog.Errorf("error while populating statusz data: %v", err)
-			http.Error(w, "error while populating statusz data", http.StatusInternalServerError)
+			http.Error(w, err.Error(), http.StatusNotAcceptable)
 			return
 		}
 
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprint(w, data)
+		switch mediaType {
+		case httputil.MediaTypeApplicationJSON:
+			deprecated := reg.deprecatedVersions()[StatuszVersion]
+			writeV1Alpha1Response(componentName, reg, w, deprecated)
+		case httputil.MediaTypeTextPlain:
+			writePlainTextResponse(componentName, reg, w)
+		default:
+			http.Error(w, "Unsupported media type", http.StatusNotAcceptable)
+		}
 	}
 }
 
-func populateStatuszData(reg statuszRegistry, componentName string) (string, error) {
+func writePlainTextResponse(componentName string, reg statuszRegistry, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if _, err := fmt.Fprintf(w, headerFmt, componentName); err != nil {
+		klog.Errorf("error while writing statusz header: %v", err)
+	}
+
 	randomIndex := rand.Intn(len(delimiters))
 	delim := html.EscapeString(delimiters[randomIndex])
 	startTime := html.EscapeString(reg.processStartTime().Format(time.UnixDate))
@@ -99,7 +118,8 @@ func populateStatuszData(reg statuszRegistry, componentName string) (string, err
 	if reg.emulationVersion() != nil {
 		emulationVersion = fmt.Sprintf(`Emulation version%s %s`, delim, html.EscapeString(reg.emulationVersion().String()))
 	}
-	paths := aggregatePaths(reg.paths())
+
+	paths := strings.Join(aggregatePaths(reg.paths()), " ")
 	if paths != "" {
 		paths = fmt.Sprintf(`Paths%s %s`, delim, html.EscapeString(paths))
 	}
@@ -112,8 +132,53 @@ Binary version%[1]s %[5]s
 %[6]s
 %[7]s
 `, delim, startTime, uptime, goVersion, binaryVersion, emulationVersion, paths)
+	if _, err := fmt.Fprint(w, status); err != nil {
+		klog.Errorf("error while writing statusz body: %v", err)
+	}
+}
 
-	return status, nil
+func writeV1Alpha1Response(componentName string, reg statuszRegistry, w http.ResponseWriter, deprecated bool) {
+	w.Header().Set("Content-Type", "application/json")
+	startTime := reg.processStartTime()
+	upTimeSeconds := int64(time.Since(startTime).Seconds())
+	goVersion := reg.goVersion()
+	binaryVersion := reg.binaryVersion().String()
+	var emulationVersion string
+	if reg.emulationVersion() != nil {
+		emulationVersion = reg.emulationVersion().String()
+	}
+
+	paths := aggregatePaths(reg.paths())
+	status := v1alpha1.Statusz{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       StatuszKind,
+			APIVersion: fmt.Sprintf("%s/%s", StatuszGroup, StatuszVersion),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: componentName,
+		},
+		StartTime:        startTime.Format(time.RFC3339),
+		UptimeSeconds:    upTimeSeconds,
+		GoVersion:        goVersion,
+		BinaryVersion:    binaryVersion,
+		EmulationVersion: emulationVersion,
+		Paths:            paths,
+	}
+
+	if deprecated {
+		w.Header().Set("Warning", `299 - "This version of the statusz endpoint is deprecated. Please use a newer version."`)
+	}
+
+	data, err := json.Marshal(status)
+	if err != nil {
+		klog.Errorf("error while marshalling statusz data for v1alpha1: %v", err)
+		http.Error(w, "error while marshalling statusz data for v1alpha1", http.StatusInternalServerError)
+		return
+	}
+
+	if _, err := w.Write(data); err != nil {
+		klog.Errorf("error while writing statusz response: %v", err)
+	}
 }
 
 func uptime(t time.Time) string {
@@ -122,10 +187,14 @@ func uptime(t time.Time) string {
 		upSince/3600, (upSince/60)%60, upSince%60)
 }
 
-func aggregatePaths(listedPaths []string) string {
+func aggregatePaths(listedPaths []string) []string {
 	paths := make(map[string]bool)
 	for _, listedPath := range listedPaths {
-		folder := "/" + strings.Split(listedPath, "/")[1]
+		parts := strings.Split(listedPath, "/")
+		if len(parts) < 2 || parts[1] == "" {
+			continue
+		}
+		folder := "/" + parts[1]
 		if !paths[folder] && !nonDebuggingEndpoints[folder] {
 			paths[folder] = true
 		}
@@ -137,10 +206,5 @@ func aggregatePaths(listedPaths []string) string {
 	}
 	sort.Strings(sortedPaths)
 
-	var path string
-	for _, p := range sortedPaths {
-		path += " " + p
-	}
-
-	return path
+	return sortedPaths
 }
