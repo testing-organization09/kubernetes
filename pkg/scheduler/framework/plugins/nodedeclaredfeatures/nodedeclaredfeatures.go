@@ -67,18 +67,6 @@ func (pl *NodeDeclaredFeatures) Name() string {
 	return Name
 }
 
-// NewWithNodeDeclaredFeaturesFramework creates a NodeDeclaredFeatures plugin with a custom helper for testing.
-func NewWithNodeDeclaredFeaturesFramework(framework *nodedeclaredfeatures.Framework, ver string) (fwk.Plugin, error) {
-	v, err := versionutil.ParseSemantic(ver)
-	if err != nil {
-		v = versionutil.MustParseGeneric("v0.0.0")
-	}
-	return &NodeDeclaredFeatures{
-		ndfFramework: framework,
-		version:      v,
-	}, nil
-}
-
 // New initializes a new plugin and returns it.
 func New(ctx context.Context, plArgs runtime.Object, fh fwk.Handle, fts feature.Features) (fwk.Plugin, error) {
 	if !fts.EnableNodeDeclaredFeatures {
