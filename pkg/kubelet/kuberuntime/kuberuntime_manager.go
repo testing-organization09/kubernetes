@@ -1102,18 +1102,20 @@ func (m *kubeGenericRuntimeManager) computePodActions(ctx context.Context, pod *
 		return changes
 	}
 
+	logger.Info("DEBUG", "status", podStatus)
 	// Number of running containers to keep.
 	keepCount := 0
 	// check the status of containers.
 	for idx, container := range pod.Spec.Containers {
 		containerStatus := podStatus.FindContainerStatusByName(container.Name)
 
-		// In some cases, after syncPod completes,
-		// there may be a delay in container events reported by the container runtime.
-		// This can result in the inability to obtain the latest pod status when entering syncPod again.
-		// This aims to prevent delayed states from interfering with the behavior of syncPod.
-		if containerStatus != nil && utilfeature.DefaultFeatureGate.Enabled(features.EventedPLEG) && pleg.IsEventedPLEGInUse() && kubecontainer.IsContainerPendingStart(containerStatus) {
-			logger.V(4).Info("The container's status is Created, but it did not enter the Running state within the grace period. Waiting for the next cycle.", "pod", klog.KObj(pod), "containerName", container.Name)
+		// With EventedPLEG, the pod status may be stale, and we need to be tolerant of
+		// states that might be lagging. This block implements a grace period to avoid
+		// unnecessary restarts due to these race conditions.
+		if utilfeature.DefaultFeatureGate.Enabled(features.EventedPLEG) && pleg.IsEventedPLEGInUse() && containerStatus != nil && kubecontainer.IsContainerPendingStart(containerStatus) {
+			// The container is being created, but the 'ContainerStarted' event hasn't arrived.
+			// We wait for the next cycle.
+			logger.V(3).Info("Container is pending start, waiting for next sync cycle.", "pod", klog.KObj(pod), "containerName", container.Name)
 			keepCount++
 			continue
 		}
@@ -1132,6 +1134,35 @@ func (m *kubeGenericRuntimeManager) computePodActions(ctx context.Context, pod *
 		// need to restart it.
 		if containerStatus == nil || containerStatus.State != kubecontainer.ContainerStateRunning {
 			if kubecontainer.ShouldContainerBeRestarted(logger, &container, pod, podStatus) {
+				if utilfeature.DefaultFeatureGate.Enabled(features.EventedPLEG) && pleg.IsEventedPLEGInUse() && pod.DeletionTimestamp == nil && containerStatus != nil {
+					// Defensive check for race conditions. If the most recently created
+					// container in the pod is not the current container, and a regular container has just exited,
+					// we apply a grace period. This indicates a multi-container restart is likely
+					// in progress, and waiting avoids a race condition.
+					var isContainerPendingExited bool
+					if len(podStatus.ContainerStatuses) > 0 {
+						latestStatus := podStatus.ContainerStatuses[0]
+						if latestStatus.Name != containerStatus.Name {
+							isContainerPendingExited = true
+						}
+					}
+					// The container just exited. A restart might already be in progress,
+					// but the 'ContainerCreated' event for the new attempt hasn't arrived yet.
+					// We wait for a short grace period to allow the event to arrive.
+					if isContainerPendingExited && containerStatus.State == kubecontainer.ContainerStateExited {
+						// This is a short grace period to allow the 'ContainerCreated' event to be processed by PLEG.
+						const plegEventGracePeriod = 1 * time.Second
+						if time.Since(containerStatus.FinishedAt) < plegEventGracePeriod {
+							// In this edge case, we need to re-trigger the syncPod cycle to avoid missing container events.
+							// If the container's status has not been updated after one second,
+							// we consider the container to have stopped rather than waiting for a restart.
+							m.runtimeHelper.RequestPodReSync(pod.UID)
+							logger.V(3).Info("Container has just exited, waiting for container event grace period to avoid race.", "pod", klog.KObj(pod), "containerName", container.Name)
+							keepCount++
+							continue
+						}
+					}
+				}
 				logger.V(3).Info("Container of pod is not in the desired state and shall be started", "containerName", container.Name, "pod", klog.KObj(pod))
 				changes.ContainersToStart = append(changes.ContainersToStart, idx)
 				if containerStatus != nil && containerStatus.State == kubecontainer.ContainerStateUnknown {
