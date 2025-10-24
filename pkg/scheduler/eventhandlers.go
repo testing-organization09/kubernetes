@@ -163,6 +163,8 @@ func (sched *Scheduler) updatePod(oldObj, newObj interface{}) {
 		if responsibleForPod(oldPod, sched.Profiles) {
 			// Pod shouldn't be in the scheduling queue, but in unlikely event that the pod has been bound
 			// by another component, it should be removed from scheduling queue for correctness.
+			// Passing "true" means that removal from the scheduling queue is caused by a binding event,
+			// not by removal of the pod from the cluster.
 			sched.deletePodFromSchedulingQueue(oldPod, true)
 		}
 	} else if responsibleForPod(oldPod, sched.Profiles) {
@@ -179,6 +181,8 @@ func (sched *Scheduler) deletePod(obj interface{}) {
 		if assignedPod(pod) {
 			sched.deleteAssignedPodFromCache(pod)
 		} else if responsibleForPod(pod, sched.Profiles) {
+			// Passing "false" means that removal from the scheduling queue is caused by
+			// removal of the pod from the cluster, not by a binding event.
 			sched.deletePodFromSchedulingQueue(pod, false)
 		}
 		return
@@ -193,6 +197,8 @@ func (sched *Scheduler) deletePod(obj interface{}) {
 		// it's assigned or not. Attempting to cleanup anyways.
 		sched.deleteAssignedPodFromCache(pod)
 		if responsibleForPod(pod, sched.Profiles) {
+			// Passing "false" means that removal from the scheduling queue is caused by
+			// removal of the pod from the cluster, not by a binding event.
 			sched.deletePodFromSchedulingQueue(pod, false)
 		}
 		return
@@ -317,7 +323,7 @@ func hasNominatedNodeNameChanged(oldPod, newPod *v1.Pod) bool {
 	return len(oldPod.Status.NominatedNodeName) > 0 && oldPod.Status.NominatedNodeName != newPod.Status.NominatedNodeName
 }
 
-func (sched *Scheduler) deletePodFromSchedulingQueue(pod *v1.Pod, bound bool) {
+func (sched *Scheduler) deletePodFromSchedulingQueue(pod *v1.Pod, inBinding bool) {
 	start := time.Now()
 	defer metrics.EventHandlingLatency.WithLabelValues(framework.EventUnscheduledPodDelete.Label()).Observe(metrics.SinceInSeconds(start))
 
@@ -325,9 +331,11 @@ func (sched *Scheduler) deletePodFromSchedulingQueue(pod *v1.Pod, bound bool) {
 
 	logger.V(3).Info("Delete event for unscheduled pod", "pod", klog.KObj(pod))
 	sched.SchedulingQueue.Delete(pod)
-	if bound {
-		// In the unlikely event that the pod has been bound by another component,
-		// so it has to be removed from the scheduling queue to ensure correctness.
+	if inBinding {
+		// In the case of a binding, the rest can be skipped because it is not really a pod removal operation, but a binding.
+		// Any necessary notifications will be sent by the binding process, unless it was an unlikely external binding.
+		// In that case, we need to notify about the release of resources that were held by different assume/nomination
+		// once the https://github.com/kubernetes/kubernetes/issues/134859 is fixed.
 		return
 	}
 	isAssumed, err := sched.Cache.IsAssumedPod(pod)
