@@ -563,6 +563,7 @@ func (s *sharedIndexInformer) RunWithContext(ctx context.Context) {
 			ShouldResync:      s.processor.shouldResync,
 
 			Process:                      s.HandleDeltas,
+			ProcessBatch:                 s.HandleBatchDeltas,
 			WatchErrorHandlerWithContext: s.watchErrorHandler,
 		}
 
@@ -731,6 +732,15 @@ func (s *sharedIndexInformer) HandleDeltas(obj interface{}, isInInitialList bool
 
 	if deltas, ok := obj.(Deltas); ok {
 		return processDeltas(s, s.indexer, deltas, isInInitialList)
+	}
+	return errors.New("object given as Process argument is not Deltas")
+}
+
+func (s *sharedIndexInformer) HandleBatchDeltas(obj interface{}, isInInitialList bool) error {
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	if deltaList, ok := obj.([]Deltas); ok {
+		return processDeltasInBatch(s, s.indexer, deltaList, isInInitialList)
 	}
 	return errors.New("object given as Process argument is not Deltas")
 }
