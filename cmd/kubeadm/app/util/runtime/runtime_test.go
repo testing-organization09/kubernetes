@@ -24,6 +24,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	v1 "k8s.io/cri-api/pkg/apis/runtime/v1"
 
@@ -32,6 +34,7 @@ import (
 )
 
 var errTest = errors.New("test")
+var errNotImplemented = status.New(codes.Unimplemented, "not implemented").Err()
 
 func TestNewContainerRuntime(t *testing.T) {
 	for _, tc := range []struct {
@@ -495,6 +498,54 @@ func TestPullImagesInParallel(t *testing.T) {
 			err := containerRuntime.PullImagesInParallel([]string{"first", "second"}, tc.ifNotPresent)
 
 			assert.Equal(t, tc.shouldError, err != nil)
+		})
+	}
+}
+
+func TestIsRuntimeConfigEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		prepare     func(*fakeImpl)
+		shouldError bool
+		expected    bool
+	}{
+		{
+			name: "valid: RuntimeConfig gRPC method is implemented",
+			prepare: func(mock *fakeImpl) {
+				mock.RuntimeConfigReturns(&v1.RuntimeConfigResponse{}, nil)
+			},
+			shouldError: false,
+			expected:    true,
+		},
+		{
+			name: "invalid: RuntimeConfig gRPC method is not implemented",
+			prepare: func(mock *fakeImpl) {
+				mock.RuntimeConfigReturns(nil, errNotImplemented)
+			},
+			shouldError: false,
+			expected:    false,
+		},
+		{
+			name: "invalid: RuntimeConfig gRPC method returns an error",
+			prepare: func(mock *fakeImpl) {
+				mock.RuntimeConfigReturns(nil, errTest)
+			},
+			shouldError: true,
+			expected:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			containerRuntime := NewContainerRuntime("")
+			mock := &fakeImpl{}
+			if tc.prepare != nil {
+				tc.prepare(mock)
+			}
+			containerRuntime.SetImpl(mock)
+
+			enabled, err := containerRuntime.IsRuntimeConfigImplemented()
+
+			assert.Equal(t, tc.shouldError, err != nil)
+			assert.Equal(t, tc.expected, enabled)
 		})
 	}
 }

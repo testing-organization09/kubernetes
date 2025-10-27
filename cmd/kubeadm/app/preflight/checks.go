@@ -91,6 +91,55 @@ func (crc ContainerRuntimeCheck) Check() (warnings, errorList []error) {
 	return warnings, errorList
 }
 
+// ContainerRuntimeVersionCheck verifies the version compatibility between installed container runtime and kubelet.
+type ContainerRuntimeVersionCheck struct {
+	runtime utilruntime.ContainerRuntime
+
+	isUpgrade bool
+	exec      utilsexec.Interface
+}
+
+// Name returns label for RuntimeCheck.
+func (ContainerRuntimeVersionCheck) Name() string {
+	return "ContainerRuntimeVersion"
+}
+
+// Check validates the container runtime version compatibility with kubelet.
+func (crc ContainerRuntimeVersionCheck) Check() (warnings, errorList []error) {
+	klog.V(1).Infoln("validating the container runtime version compatibility")
+
+	kubeletVersion, err := GetKubeletVersion(crc.exec)
+	if err != nil {
+		return nil, []error{errors.Wrap(err, "couldn't get kubelet version")}
+	}
+	// During upgrade we want to check the next kubelet MINOR version.
+	// The below approach does not support k8s MAJOR version bumps.
+	if crc.isUpgrade {
+		kubeletVersion = kubeletVersion.WithMinor(kubeletVersion.Minor() + 1)
+	}
+
+	ok, err := crc.runtime.IsRuntimeConfigImplemented()
+	if err != nil {
+		return nil, []error{errors.Wrap(err, "couldn't check if runtime config is available")}
+	}
+	if !ok {
+		if kubeletVersion.GreaterThan(versionutil.MustParseSemantic("v1.35.0")) {
+			err := errors.New("CRI implementation should be updated to support RuntimeConfig. " +
+				"Falling back to using cgroupDriver from kubelet config will be removed in 1.36. " +
+				"You must also explicitly skip this validation. " +
+				"For more information, see https://git.k8s.io/enhancements/keps/sig-node/4033-group-driver-detection-over-cri")
+			errorList = append(errorList, err)
+		} else {
+			warning := errors.New("CRI implementation should be updated to support RuntimeConfig. " +
+				"Falling back to using cgroupDriver from kubelet config will be removed in 1.36. " +
+				"For more information, see https://git.k8s.io/enhancements/keps/sig-node/4033-group-driver-detection-over-cri")
+			warnings = append(warnings, warning)
+		}
+	}
+
+	return warnings, errorList
+}
+
 // ServiceCheck verifies that the given service is enabled and active. If we do not
 // detect a supported init system however, all checks are skipped and a warning is
 // returned.
@@ -1085,9 +1134,16 @@ func RunRootCheckOnly(ignorePreflightErrors sets.Set[string]) error {
 }
 
 // RunUpgradeChecks initializes checks slice of structs and call RunChecks
-func RunUpgradeChecks(execer utilsexec.Interface, ignorePreflightErrors sets.Set[string]) error {
+func RunUpgradeChecks(execer utilsexec.Interface, cfg *kubeadmapi.InitConfiguration, ignorePreflightErrors sets.Set[string]) error {
+	containerRuntime := utilruntime.NewContainerRuntime(cfg.NodeRegistration.CRISocket)
+	if err := containerRuntime.Connect(); err != nil {
+		return handleError(os.Stderr, err.Error())
+	}
+	defer containerRuntime.Close()
+
 	checks := []Checker{
 		SystemVerificationCheck{isUpgrade: true, exec: execer},
+		ContainerRuntimeVersionCheck{runtime: containerRuntime, isUpgrade: true, exec: execer},
 	}
 
 	return RunChecks(checks, os.Stderr, ignorePreflightErrors)
