@@ -587,7 +587,8 @@ func (ev *Evaluator) prepareCandidateAsync(c Candidate, pod *v1.Pod, pluginName 
 		// and the pod could end up stucking at the unschedulable pod pool
 		// by all the pod removal events being ignored.
 		// In order to prevent requesting preemption of the same pod multiple times for the same preemptor,
-		// preemptor is marked as "waiting for preemption of one last victim" (by adding it to preemptingLast map).
+		// preemptor is marked as "waiting for preemption of a victim" (by adding it to preempting map) and
+		// for optimization purposes the last victim is recorded in lastVictimsPendingPreemption.
 		ev.Handler.Parallelizer().Until(ctx, len(c.Victims().Pods)-1, preemptPod, ev.PluginName)
 		if err := errCh.ReceiveError(); err != nil {
 			utilruntime.HandleErrorWithContext(ctx, err, "Error occurred during async preemption")
