@@ -251,8 +251,13 @@ func (jm *Controller) Run(ctx context.Context, workers int) {
 	jm.broadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: jm.kubeClient.CoreV1().Events("")})
 	defer jm.broadcaster.Shutdown()
 
-	defer jm.queue.ShutDown()
-	defer jm.orphanQueue.ShutDown()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-ctx.Done()
+		jm.queue.ShutDown()
+		jm.orphanQueue.ShutDown()
+	})
+	defer wg.Wait()
 
 	logger.Info("Starting job controller")
 	defer logger.Info("Shutting down job controller")
@@ -262,11 +267,13 @@ func (jm *Controller) Run(ctx context.Context, workers int) {
 	}
 
 	for i := 0; i < workers; i++ {
-		go wait.UntilWithContext(ctx, jm.worker, time.Second)
-		go wait.UntilWithContext(ctx, jm.orphanWorker, time.Second)
+		wg.Go(func() {
+			wait.UntilWithContext(ctx, jm.worker, time.Second)
+		})
+		wg.Go(func() {
+			wait.UntilWithContext(ctx, jm.orphanWorker, time.Second)
+		})
 	}
-
-	<-ctx.Done()
 }
 
 // getPodJobs returns a list of Jobs that potentially match a Pod.
