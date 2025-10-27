@@ -1826,7 +1826,7 @@ func makeAllocationManager(t *testing.T, runtime *containertest.FakeRuntime, all
 	)
 	allocationManager.SetContainerRuntime(runtime)
 
-	getNode := func() (*v1.Node, error) {
+	getNode := func(bool) (*v1.Node, error) {
 		return &v1.Node{
 			Status: v1.NodeStatus{
 				Capacity: v1.ResourceList{
