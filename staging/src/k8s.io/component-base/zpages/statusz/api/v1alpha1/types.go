@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // Statusz is a struct used for versioned statusz endpoint.
 type Statusz struct {
 	// TypeMeta is the type metadata for the object.
@@ -28,7 +29,7 @@ type Statusz struct {
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// StartTime is the time the component process was initiated.
-	StartTime string `json:"startTime"`
+	StartTime metav1.Time `json:"startTime"`
 	// UptimeSeconds is the duration in seconds for which the component has been running continuously.
 	UptimeSeconds int64 `json:"uptimeSeconds"`
 	// GoVersion is the version of the Go programming language used to build the binary.
@@ -44,5 +45,6 @@ type Statusz struct {
 	EmulationVersion string `json:"emulationVersion,omitempty"`
 	// Paths contains relative URLs to other essential read-only endpoints for debugging and troubleshooting.
 	// +optional
+	// +listType=set
 	Paths []string `json:"paths"`
 }

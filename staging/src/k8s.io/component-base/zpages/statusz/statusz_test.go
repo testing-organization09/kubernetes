@@ -28,7 +28,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/version"
-	v1alpha1 "k8s.io/component-base/zpages/statusz/v1alpha1"
+
+	v1alpha1 "k8s.io/component-base/zpages/statusz/api/v1alpha1"
 )
 
 const wantTmpl = `
@@ -112,20 +113,21 @@ func TestHandleStatusz(t *testing.T) {
 			wantStatusCode: http.StatusOK,
 			wantJSONBody: &v1alpha1.Statusz{
 				TypeMeta: metav1.TypeMeta{
-					Kind:       StatuszKind,
-					APIVersion: fmt.Sprintf("%s/%s", StatuszGroup, StatuszVersion),
+					Kind:       Kind,
+					APIVersion: fmt.Sprintf("%s/%s", GroupName, Version),
 				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-server",
 				},
-				StartTime:        fakeStartTime.Format(time.RFC3339),
+				StartTime:        metav1.Time{Time: fakeStartTime},
 				UptimeSeconds:    int64(time.Since(fakeStartTime).Seconds()),
 				GoVersion:        fakeGoVersion,
 				BinaryVersion:    fakeBvStr,
 				EmulationVersion: fakeEvStr,
 				Paths:            []string{"/livez", "/readyz"},
 			},
-		}, {
+		},
+		{
 			name:          "no accept header",
 			acceptHeader:  "",
 			componentName: "test-server",
@@ -225,13 +227,13 @@ func TestHandleStatusz(t *testing.T) {
 			wantStatusCode: http.StatusOK,
 			wantJSONBody: &v1alpha1.Statusz{
 				TypeMeta: metav1.TypeMeta{
-					Kind:       StatuszKind,
-					APIVersion: fmt.Sprintf("%s/%s", StatuszGroup, StatuszVersion),
+					Kind:       Kind,
+					APIVersion: fmt.Sprintf("%s/%s", GroupName, Version),
 				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-server",
 				},
-				StartTime:        fakeStartTime.Format(time.RFC3339),
+				StartTime:        metav1.Time{Time: fakeStartTime},
 				UptimeSeconds:    int64(time.Since(fakeStartTime).Seconds()),
 				GoVersion:        fakeGoVersion,
 				BinaryVersion:    fakeBvStr,
@@ -269,7 +271,7 @@ func TestHandleStatusz(t *testing.T) {
 					if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 						t.Fatalf("unexpected error while unmarshalling response: %v", err)
 					}
-					if diff := cmp.Diff(*tt.wantJSONBody, got); diff != "" {
+					if diff := cmp.Diff(*tt.wantJSONBody, got, timeEqual()); diff != "" {
 						t.Errorf("Unexpected diff on response (-want,+got):\n%s", diff)
 					}
 					if tt.wantWarning {
@@ -327,4 +329,10 @@ func (f fakeRegistry) emulationVersion() *version.Version {
 
 func (f fakeRegistry) paths() []string {
 	return f.listedPaths
+}
+
+func timeEqual() cmp.Option {
+	return cmp.Comparer(func(expectedTime, actualTime metav1.Time) bool {
+		return expectedTime.Truncate(time.Second).Equal(actualTime.Truncate(time.Second))
+	})
 }

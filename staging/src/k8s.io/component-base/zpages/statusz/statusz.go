@@ -17,7 +17,7 @@ limitations under the License.
 package statusz
 
 import (
-	"encoding/json"
+	"bytes"
 	"fmt"
 	"html"
 	"math/rand"
@@ -26,12 +26,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/munnerz/goautoneg"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/component-base/compatibility"
 	"k8s.io/component-base/zpages/httputil"
 	"k8s.io/klog/v2"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	v1alpha1 "k8s.io/component-base/zpages/statusz/v1alpha1"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	v1alpha1 "k8s.io/component-base/zpages/statusz/api/v1alpha1"
 )
 
 var (
@@ -43,13 +48,17 @@ var (
 		"/openapi":     true,
 		"/.well-known": true,
 	}
+	supportedMediaTypes = []string{
+		"text/plain",
+		"application/json",
+	}
 )
 
 const (
 	DefaultStatuszPath = "/statusz"
-	StatuszKind        = "Statusz"
-	StatuszGroup       = "config.k8s.io"
-	StatuszVersion     = "v1alpha1"
+	Kind               = "Statusz"
+	GroupName          = "config.k8s.io"
+	Version            = "v1alpha1"
 )
 
 const headerFmt = `
@@ -64,7 +73,9 @@ type mux interface {
 type ListedPathsOption []string
 
 func NewRegistry(effectiveVersion compatibility.EffectiveVersion, opts ...Option) statuszRegistry {
-	r := &registry{effectiveVersion: effectiveVersion}
+	r := &registry{
+		effectiveVersion: effectiveVersion,
+	}
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -73,30 +84,38 @@ func NewRegistry(effectiveVersion compatibility.EffectiveVersion, opts ...Option
 }
 
 func Install(m mux, componentName string, reg statuszRegistry) {
-	m.Handle(DefaultStatuszPath, handleStatusz(componentName, reg))
+	scheme := runtime.NewScheme()
+	v1alpha1.AddToScheme(scheme)
+	serializer := serializer.NewCodecFactory(scheme)
+	m.Handle(DefaultStatuszPath, handleStatusz(componentName, reg, serializer, httputil.StatuszEndpointRestrictions{}))
 }
 
-func handleStatusz(componentName string, reg statuszRegistry) http.HandlerFunc {
+func handleStatusz(componentName string, reg statuszRegistry, serializer runtime.NegotiatedSerializer, restrictions httputil.StatuszEndpointRestrictions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		supportedMediaTypes := []string{
-			httputil.MediaTypeTextPlain,
-			httputil.MediaTypeApplicationJSON,
-		}
-
-		mediaType, err := httputil.NegotiateMediaTypeWithVersion(r, supportedMediaTypes, StatuszVersion, StatuszGroup, StatuszKind)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotAcceptable)
+		accept := r.Header.Get("Accept")
+		if accept == "" || accept == "*/*" {
+			writePlainTextResponse(componentName, reg, w)
 			return
 		}
 
-		switch mediaType {
-		case httputil.MediaTypeApplicationJSON:
-			deprecated := reg.deprecatedVersions()[StatuszVersion]
-			writeV1Alpha1Response(componentName, reg, w, deprecated)
-		case httputil.MediaTypeTextPlain:
+		chosenMediaType := goautoneg.Negotiate(accept, supportedMediaTypes)
+		switch chosenMediaType {
+
+		case "text/plain":
 			writePlainTextResponse(componentName, reg, w)
+
+		case "application/json":
+			serializerInfo, gvk, err := httputil.NegotiateMediaType(r, serializer, restrictions)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusNotAcceptable)
+				return
+			}
+			writeJSONResponse(componentName, reg, serializerInfo, gvk, w, r)
 		default:
-			http.Error(w, "Unsupported media type", http.StatusNotAcceptable)
+			msg := "not acceptable: supported media types are: " +
+				`application/json;as=Statusz;g=config.k8s.io;v=v1alpha1, ` +
+				`text/plain`
+			http.Error(w, msg, http.StatusNotAcceptable)
 		}
 	}
 }
@@ -137,10 +156,36 @@ Binary version%[1]s %[5]s
 	}
 }
 
-func writeV1Alpha1Response(componentName string, reg statuszRegistry, w http.ResponseWriter, deprecated bool) {
-	w.Header().Set("Content-Type", "application/json")
+func writeJSONResponse(componentName string, reg statuszRegistry, serializerInfo runtime.SerializerInfo, gvk *schema.GroupVersionKind, w http.ResponseWriter, r *http.Request) {
+	targetGV := schema.GroupVersion{Group: gvk.Group, Version: gvk.Version}
+	deprecated := reg.deprecatedVersions()[targetGV.Version]
+	if deprecated {
+		w.Header().Set("Warning", `299 - "This version of the statusz endpoint is deprecated. Please use a newer version."`)
+	}
+
+	encoder := serializerInfo.Serializer
+	if encoder == nil {
+		utilruntime.HandleError(fmt.Errorf("no serializer for media type %s", serializerInfo.MediaType))
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	response := statusz(componentName, reg)
+	var buf bytes.Buffer
+	if err := encoder.Encode(&response, &buf); err != nil {
+		utilruntime.HandleError(fmt.Errorf("failed to encode response: %v", err))
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", serializerInfo.MediaType)
+	w.WriteHeader(http.StatusOK)
+	w.Write(buf.Bytes())
+}
+
+func statusz(componentName string, reg statuszRegistry) v1alpha1.Statusz {
 	startTime := reg.processStartTime()
-	upTimeSeconds := int64(time.Since(startTime).Seconds())
+	upTimeSeconds := max(0, int64(time.Since(startTime).Seconds()))
 	goVersion := reg.goVersion()
 	binaryVersion := reg.binaryVersion().String()
 	var emulationVersion string
@@ -149,15 +194,15 @@ func writeV1Alpha1Response(componentName string, reg statuszRegistry, w http.Res
 	}
 
 	paths := aggregatePaths(reg.paths())
-	status := v1alpha1.Statusz{
+	data := v1alpha1.Statusz{
 		TypeMeta: metav1.TypeMeta{
-			Kind:       StatuszKind,
-			APIVersion: fmt.Sprintf("%s/%s", StatuszGroup, StatuszVersion),
+			Kind:       Kind,
+			APIVersion: fmt.Sprintf("%s/%s", GroupName, Version),
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: componentName,
 		},
-		StartTime:        startTime.Format(time.RFC3339),
+		StartTime:        metav1.Time{Time: startTime},
 		UptimeSeconds:    upTimeSeconds,
 		GoVersion:        goVersion,
 		BinaryVersion:    binaryVersion,
@@ -165,20 +210,7 @@ func writeV1Alpha1Response(componentName string, reg statuszRegistry, w http.Res
 		Paths:            paths,
 	}
 
-	if deprecated {
-		w.Header().Set("Warning", `299 - "This version of the statusz endpoint is deprecated. Please use a newer version."`)
-	}
-
-	data, err := json.Marshal(status)
-	if err != nil {
-		klog.Errorf("error while marshalling statusz data for v1alpha1: %v", err)
-		http.Error(w, "error while marshalling statusz data for v1alpha1", http.StatusInternalServerError)
-		return
-	}
-
-	if _, err := w.Write(data); err != nil {
-		klog.Errorf("error while writing statusz response: %v", err)
-	}
+	return data
 }
 
 func uptime(t time.Time) string {
