@@ -138,11 +138,10 @@ type Evaluator struct {
 	// preempting is a set that records the pods that are currently triggering preemption asynchronously,
 	// which is used to prevent the pods from entering the scheduling cycle meanwhile.
 	preempting sets.Set[types.UID]
-	// preemptingLast is a set that records the pods that are currently asynchronously triggering preemption
-	// of one last victim. This set is used to prevent the pods from entering the scheduling cycle (and requesting
-	// preemption) while waiting for preemption to complete. At the same time it allows the preemptor to be activated
-	// by a Delete event when preemption completes.
-	preemptingLast sets.Set[types.UID]
+	// lastVictimsPendingPreemption is a map that records the victim pods that are currently being preempted for a given preemptor pod,
+	// with a condition that the preemptor is waiting for one last victim to be preempted. This is used together with `preempting`
+	// to prevent the pods from entering the scheduling cycle while waiting for preemption to complete.
+	lastVictimsPendingPreemption map[types.UID]pendingVictim
 
 	// PreemptPod is a function that actually makes API calls to preempt a specific Pod.
 	// This is exposed to be replaced during tests.
@@ -151,19 +150,24 @@ type Evaluator struct {
 	Interface
 }
 
+type pendingVictim struct {
+	namespace string
+	name      string
+}
+
 func NewEvaluator(pluginName string, fh fwk.Handle, i Interface, enableAsyncPreemption bool) *Evaluator {
 	podLister := fh.SharedInformerFactory().Core().V1().Pods().Lister()
 	pdbLister := fh.SharedInformerFactory().Policy().V1().PodDisruptionBudgets().Lister()
 
 	ev := &Evaluator{
-		PluginName:            pluginName,
-		Handler:               fh,
-		PodLister:             podLister,
-		PdbLister:             pdbLister,
-		Interface:             i,
-		enableAsyncPreemption: enableAsyncPreemption,
-		preempting:            sets.New[types.UID](),
-		preemptingLast:        sets.New[types.UID](),
+		PluginName:                   pluginName,
+		Handler:                      fh,
+		PodLister:                    podLister,
+		PdbLister:                    pdbLister,
+		Interface:                    i,
+		enableAsyncPreemption:        enableAsyncPreemption,
+		preempting:                   sets.New[types.UID](),
+		lastVictimsPendingPreemption: make(map[types.UID]pendingVictim),
 	}
 
 	// PreemptPod actually makes API calls to preempt a specific Pod.
@@ -222,7 +226,24 @@ func (ev *Evaluator) IsPodRunningPreemption(podUID types.UID) bool {
 	ev.mu.RLock()
 	defer ev.mu.RUnlock()
 
-	return ev.preempting.Has(podUID) || ev.preemptingLast.Has(podUID)
+	if !ev.preempting.Has(podUID) {
+		return false
+	}
+
+	victim, ok := ev.lastVictimsPendingPreemption[podUID]
+
+	if !ok {
+		// Pod has not triggered preemption of the last victim yet.
+		return true
+	} else {
+		// Pod is waiting for preemption of one last victim. We can check if the victim has already been deleted.
+		if _, err := ev.PodLister.Pods(victim.namespace).Get(victim.name); err != nil {
+			// Victim already deleted, preemption is done.
+			return false
+		}
+		// Preemption of the last pod is still ongoing.
+		return true
+	}
 }
 
 // Preempt returns a PostFilterResult carrying suggested nominatedNodeName, along with a Status.
@@ -515,16 +536,16 @@ func (ev *Evaluator) prepareCandidateAsync(c Candidate, pod *v1.Pod, pluginName 
 		}
 	}
 
-	ev.mu.Lock()
-	if ev.preempting.Has(pod.UID) || ev.preemptingLast.Has(pod.UID) {
-		ev.mu.Unlock()
+	logger := klog.FromContext(ctx)
+	if ev.IsPodRunningPreemption(pod.UID) {
+		logger.V(2).Info("Preemptor is already waiting for preemption, will not start another attempt at this point", "preemptor", klog.KObj(pod), "node", c.Name(), "numVictims", len(c.Victims().Pods))
 		return
 	}
 
+	ev.mu.Lock()
 	ev.preempting.Insert(pod.UID)
 	ev.mu.Unlock()
 
-	logger := klog.FromContext(ctx)
 	go func() {
 		startTime := time.Now()
 		result := metrics.GoroutineResultSuccess
@@ -573,18 +594,19 @@ func (ev *Evaluator) prepareCandidateAsync(c Candidate, pod *v1.Pod, pluginName 
 			result = metrics.GoroutineResultError
 		}
 
+		lastVictim := c.Victims().Pods[len(c.Victims().Pods)-1]
 		ev.mu.Lock()
-		delete(ev.preempting, pod.UID)
-		ev.preemptingLast.Insert(pod.UID)
+		ev.lastVictimsPendingPreemption[pod.UID] = pendingVictim{namespace: lastVictim.Namespace, name: lastVictim.Name}
 		ev.mu.Unlock()
 
-		if err := ev.PreemptPod(ctx, c, pod, c.Victims().Pods[len(c.Victims().Pods)-1], pluginName); err != nil {
+		if err := ev.PreemptPod(ctx, c, pod, lastVictim, pluginName); err != nil {
 			utilruntime.HandleErrorWithContext(ctx, err, "Error occurred during async preemption")
 			result = metrics.GoroutineResultError
 		}
 
 		ev.mu.Lock()
-		ev.preemptingLast.Delete(pod.UID)
+		delete(ev.preempting, pod.UID)
+		delete(ev.lastVictimsPendingPreemption, pod.UID)
 		ev.mu.Unlock()
 
 		logger.V(2).Info("Async Preemption finished completely", "preemptor", klog.KObj(pod), "node", c.Name(), "result", result)

@@ -815,7 +815,7 @@ func TestAsyncPreemption(t *testing.T) {
 			// This scenario verifies the fix for https://github.com/kubernetes/kubernetes/issues/134249
 			// Scenario reproduces the issue:
 			// Victim pod takes long in binding. Preemptor pod attempts preemption, goes to unschedulable, then gets activated by some unknown trigger.
-			// Preemptor pod is expected to go back to unschedulable queue and remain there until victim binding and preemption is completed.
+			// Preemptor pod is expected to go back to unschedulable queue (gated on PreEnqueue) and remain there until victim binding and preemption is completed.
 			name: "victim blocked in binding, preemptor pod gets activated randomly and returns to unschedulable queue until victim is bound and deleted",
 			scenarios: []scenario{
 				{
@@ -848,23 +848,8 @@ func TestAsyncPreemption(t *testing.T) {
 					completePreemption: "preemptor",
 				},
 				{
-					name:        "activate preemptor Pod, simulating a random event that activated it",
-					activatePod: "preemptor",
-				},
-				{
-					name: "schedule the preemptor Pod again and expect it to end up in unschedulable (waiting for preemption to finish)",
-					schedulePod: &schedulePod{
-						podName:             "preemptor",
-						expectUnschedulable: true,
-					},
-				},
-				{
-					name:               "complete the preemption API call",
-					completePreemption: "preemptor",
-				},
-				{
-					name:                     "check that preemptor remained in unschedulable queue",
-					verifyPodInUnschedulable: "preemptor",
+					name:            "check pod is gated on preenqueue",
+					podGatedInQueue: "preemptor",
 				},
 				{
 					name:       "resume binding of the blocked pod",
@@ -965,7 +950,7 @@ func TestAsyncPreemption(t *testing.T) {
 					completePreemption: "preemptor-mid-priority",
 				},
 				{
-					name: "check that mid-priority Pod got activated and try scheduling it again",
+					name: "check that mid-priority Pod got activated, schedule it on node2",
 					schedulePod: &schedulePod{
 						podName:       "preemptor-mid-priority",
 						expectSuccess: true,
