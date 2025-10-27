@@ -169,7 +169,7 @@ func testEvictCluster(tCtx ktesting.TContext) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := controller.Run(tCtx); err != nil {
+		if err := controller.Run(tCtx, 10 /* workers */); err != nil {
 			tCtx.Errorf("Unexpected Run error: %w", err)
 		}
 	}()
