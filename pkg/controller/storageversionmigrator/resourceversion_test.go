@@ -377,7 +377,7 @@ func TestRVSync(t *testing.T) {
 				if isNamespaced {
 					require.Equal(t, fakeSVMNamespaceName, listAction.GetNamespace(), "expected list on fake namespace")
 				} else {
-					require.Equal(t, "", listAction.GetNamespace(), "expected cluster-scoped list")
+					require.Empty(t, listAction.GetNamespace(), "expected cluster-scoped list")
 				}
 
 				if tc.metadataErr {

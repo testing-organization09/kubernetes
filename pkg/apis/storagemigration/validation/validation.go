@@ -35,9 +35,13 @@ func ValidateStorageVersionMigration(svm *storagemigration.StorageVersionMigrati
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, apivalidation.ValidateObjectMeta(&svm.ObjectMeta, false, apimachineryvalidation.NameIsDNSSubdomain, field.NewPath("metadata"))...)
 
-	// Same validations as APIService, Group must be a DNS1123 Subdomain and Resource must be DNS1035
-	if errs := utilvalidation.IsDNS1035Label(svm.Spec.Resource.Resource); len(errs) > 0 {
-		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "resource", "resource"), svm.Spec.Resource.Resource, strings.Join(errs, ",")))
+	if len(svm.Spec.Resource.Resource) == 0 {
+		allErrs = append(allErrs, field.Required(field.NewPath("spec", "resource", "resource"), "resource is required to be set"))
+	} else {
+		// Same validations as APIService, Group must be a DNS1123 Subdomain and Resource must be DNS1035
+		if errs := utilvalidation.IsDNS1035Label(svm.Spec.Resource.Resource); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "resource", "resource"), svm.Spec.Resource.Resource, strings.Join(errs, ",")))
+		}
 	}
 
 	if len(svm.Spec.Resource.Group) != 0 {
@@ -53,13 +57,8 @@ func ValidateStorageVersionMigrationUpdate(newSVMBundle, oldSVMBundle *storagemi
 	allErrs := ValidateStorageVersionMigration(newSVMBundle)
 	allErrs = append(allErrs, apivalidation.ValidateObjectMetaUpdate(&newSVMBundle.ObjectMeta, &oldSVMBundle.ObjectMeta, field.NewPath("metadata"))...)
 
-	// prevent changes to the group, version and resource
-	if newSVMBundle.Spec.Resource.Group != oldSVMBundle.Spec.Resource.Group {
-		allErrs = append(allErrs, field.Invalid(field.NewPath("group"), newSVMBundle.Spec.Resource.Group, "field is immutable"))
-	}
-	if newSVMBundle.Spec.Resource.Resource != oldSVMBundle.Spec.Resource.Resource {
-		allErrs = append(allErrs, field.Invalid(field.NewPath("resource"), newSVMBundle.Spec.Resource.Resource, "field is immutable"))
-	}
+	// prevent changes to the spec
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(newSVMBundle.Spec, newSVMBundle.Spec, field.NewPath("spec"))...)
 
 	return allErrs
 }
@@ -70,8 +69,8 @@ func ValidateStorageVersionMigrationStatusUpdate(newSVMBundle, oldSVMBundle *sto
 	fldPath := field.NewPath("status")
 
 	// resource version should be a non-negative integer
-	_, err := resourceversion.CompareResourceVersion(newSVMBundle.Status.ResourceVersion, newSVMBundle.Status.ResourceVersion)
-	if err != nil {
+	cmp, err := resourceversion.CompareResourceVersion(newSVMBundle.Status.ResourceVersion, newSVMBundle.Status.ResourceVersion)
+	if err != nil || cmp != 0 {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("resourceVersion"), newSVMBundle.Status.ResourceVersion, err.Error()))
 	}
 

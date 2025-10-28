@@ -182,7 +182,7 @@ func (rv *ResourceVersionController) sync(ctx context.Context, key string) error
 	}
 	// working with copy to avoid race condition between this and migration controller
 	toBeProcessedSVM := svm.DeepCopy()
-	gr := getGRFromResource(toBeProcessedSVM)
+	gr := toBeProcessedSVM.Spec.Resource
 
 	if meta.IsStatusConditionTrue(toBeProcessedSVM.Status.Conditions, string(svmv1beta1.MigrationSucceeded)) ||
 		meta.IsStatusConditionTrue(toBeProcessedSVM.Status.Conditions, string(svmv1beta1.MigrationFailed)) {
@@ -200,6 +200,11 @@ func (rv *ResourceVersionController) sync(ctx context.Context, key string) error
 		return err
 	}
 	if !exists {
+		// our GC cache could be missing a recently created custom resource, so give it some time to catch up
+		// we resync discovery every 30 seconds so twice that should be sufficient
+		if toBeProcessedSVM.CreationTimestamp.Add(time.Minute).After(time.Now()) {
+			return fmt.Errorf("resource does not exist in our rest mapper, requeuing to attempt again")
+		}
 		return rv.failMigration(ctx, toBeProcessedSVM, "resource does not exist in discovery")
 	}
 
@@ -207,8 +212,7 @@ func (rv *ResourceVersionController) sync(ctx context.Context, key string) error
 	if err != nil {
 		return err
 	}
-	// At least one of the versions of the object does not support CRUD
-	// operations for migration.
+	// The resource does not support CRUD operations for migration.
 	if !isMigratable {
 		err := fmt.Errorf("resource %q does not support discovery operations: %v", gvr.String(), verbsRequiredForMigration)
 		logger.Error(err, "resource is not able to be migrated, not retrying", "gvr", gvr.String())
@@ -267,14 +271,21 @@ func (rv *ResourceVersionController) getLatestResourceVersion(gvr schema.GroupVe
 	return randomList.GetResourceVersion(), err
 }
 
-func resourceFor(mapper meta.RESTMapper, gvr schema.GroupVersionResource) (*schema.GroupVersionResource, bool, error) {
-	mapperGVRs, err := mapper.ResourcesFor(gvr)
+func resourceFor(mapper meta.RESTMapper, gr metav1.GroupResource) (*schema.GroupVersionResource, bool, error) {
+	partial := schema.GroupVersionResource{
+		Group:    gr.Group,
+		Resource: gr.Resource,
+	}
+	mapperGVRs, err := mapper.ResourcesFor(partial)
+	if meta.IsNoMatchError(err) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}
 
 	for _, mapperGVR := range mapperGVRs {
-		if mapperGVR.Group == gvr.Group && mapperGVR.Resource == gvr.Resource {
+		if mapperGVR.Group == gr.Group && mapperGVR.Resource == gr.Resource {
 			return &mapperGVR, true, nil
 		}
 	}

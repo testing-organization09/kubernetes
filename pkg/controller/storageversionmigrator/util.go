@@ -18,25 +18,19 @@ package storageversionmigrator
 
 import (
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	svmv1beta1 "k8s.io/api/storagemigration/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
-
-func getGRFromResource(svm *svmv1beta1.StorageVersionMigration) schema.GroupVersionResource {
-	return schema.GroupVersionResource{
-		Group:    svm.Spec.Resource.Group,
-		Resource: svm.Spec.Resource.Resource,
-	}
-}
 
 func setStatusConditions(
 	toBeUpdatedSVM *svmv1beta1.StorageVersionMigration,
 	conditionType svmv1beta1.MigrationConditionType,
 	reason, message string,
 ) *svmv1beta1.StorageVersionMigration {
-	if meta.IsStatusConditionTrue(toBeUpdatedSVM.Status.Conditions, string(conditionType)) {
+	// Cannot set the condition twice.
+	if meta.IsStatusConditionTrue(toBeUpdatedSVM.Status.Conditions, string(conditionType)) ||
+		meta.IsStatusConditionFalse(toBeUpdatedSVM.Status.Conditions, string(conditionType)) {
 		return toBeUpdatedSVM
 	}
 

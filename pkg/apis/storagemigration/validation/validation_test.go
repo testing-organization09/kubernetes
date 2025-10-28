@@ -42,7 +42,7 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupResource{
+					Resource: metav1.GroupResource{
 						Group:    "non-empty",
 						Resource: "non-empty",
 					},
@@ -57,13 +57,13 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupResource{
+					Resource: metav1.GroupResource{
 						Group:    "",
 						Resource: "",
 					},
 				},
 			},
-			errorString: fmt.Sprintf("spec.resource.resource: Invalid value: \"\": %s", dns1035ErrMsg),
+			errorString: "spec.resource.resource: Required value: resource is required to be set",
 		},
 		{
 			name: "when resource is empty",
@@ -72,13 +72,13 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupResource{
+					Resource: metav1.GroupResource{
 						Group:    "non-empty",
 						Resource: "",
 					},
 				},
 			},
-			errorString: fmt.Sprintf("spec.resource.resource: Invalid value: \"\": %s", dns1035ErrMsg),
+			errorString: "spec.resource.resource: Required value: resource is required to be set",
 		},
 		{
 			name: "when resource is invalid",
@@ -87,7 +87,7 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupResource{
+					Resource: metav1.GroupResource{
 						Group:    "non-empty",
 						Resource: ".",
 					},
@@ -102,7 +102,7 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupResource{
+					Resource: metav1.GroupResource{
 						Group:    "-",
 						Resource: "non-empty",
 					},

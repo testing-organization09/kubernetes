@@ -28,15 +28,6 @@ import "k8s.io/apimachinery/pkg/runtime/schema/generated.proto";
 // Package-wide variables from generator "generated".
 option go_package = "k8s.io/api/storagemigration/v1beta1";
 
-// The names of the group, the and the resource.
-message GroupResource {
-  // The name of the group.
-  optional string group = 1;
-
-  // The name of the resource.
-  optional string resource = 2;
-}
-
 // StorageVersionMigration represents a migration of stored data to the latest
 // storage version.
 message StorageVersionMigration {
@@ -70,7 +61,7 @@ message StorageVersionMigrationSpec {
   // The resource that is being migrated. The migrator sends requests to
   // the endpoint serving the resource.
   // Immutable.
-  optional GroupResource resource = 1;
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.GroupResource resource = 1;
 }
 
 // Status of the storage version migration.

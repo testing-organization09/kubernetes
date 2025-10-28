@@ -53,7 +53,7 @@ const (
 )
 
 type graphBuilder interface {
-	GetMonitor(ctx context.Context, gvr schema.GroupVersionResource) (*garbagecollector.Monitor, error)
+	GetMonitor(ctx context.Context, gvr schema.GroupVersionResource) (*garbagecollector.Monitor, bool, error)
 }
 
 type SVMController struct {
@@ -185,11 +185,6 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 	logger := klog.FromContext(ctx)
 	startTime := time.Now()
 
-	if svmc.dependencyGraphBuilder == nil {
-		logger.V(4).Info("dependency graph builder is not set. we will skip migration")
-		return nil
-	}
-
 	// SVM is a cluster scoped resource so we don't care about the namespace
 	_, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
@@ -217,13 +212,15 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 		logger.V(4).Info("The latest resource version is empty. We will attempt to migrate once the resource version is available.")
 		return nil
 	}
-	gr := getGRFromResource(toBeProcessedSVM)
-	gvr, exists, err := resourceFor(svmc.restMapper, gr)
-
+	gvr, exists, err := resourceFor(svmc.restMapper, toBeProcessedSVM.Spec.Resource)
 	if err != nil {
 		return err
 	}
 	if !exists {
+		logger.V(4).Error(err, "resource does not exist in our rest mapper", "gvr", gvr.String())
+		if toBeProcessedSVM.CreationTimestamp.Add(time.Minute).After(time.Now()) {
+			return fmt.Errorf("resource does not exist in rest mapper, requeuing to attempt again: %w", err)
+		}
 		return fmt.Errorf("unable to obtain GVR from discovery")
 	}
 
@@ -232,21 +229,18 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 	monCtx, monCtxCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer monCtxCancel()
 
-	resourceMonitor, errMonitor := svmc.dependencyGraphBuilder.GetMonitor(monCtx, *gvr)
-	if resourceMonitor != nil {
-		if errMonitor != nil {
-			// non nil monitor indicates that error is due to resource not being synced
-			return fmt.Errorf("dependency graph is not synced, requeuing to attempt again: %w", errMonitor)
-		}
-	} else {
+	resourceMonitor, hasSynced, errMonitor := svmc.dependencyGraphBuilder.GetMonitor(monCtx, *gvr)
+	if errMonitor != nil {
+		return errMonitor
+	}
+	if !hasSynced {
 		logger.V(4).Error(errMonitor, "resource does not exist in GC", "gvr", gvr.String())
 
-		// our GC cache could be missing a recently created custom resource, so give it some time to catch up
+		// our mapper could be missing a recently created custom resource, so give it some time to catch up
 		// we resync discovery every 30 seconds so twice that should be sufficient
 		if toBeProcessedSVM.CreationTimestamp.Add(time.Minute).After(time.Now()) {
 			return fmt.Errorf("resource does not exist in GC, requeuing to attempt again: %w", errMonitor)
 		}
-
 		return svmc.failMigration(ctx, toBeProcessedSVM, fmt.Errorf("resource does not exist in GC: %w", errMonitor))
 	}
 
@@ -272,8 +266,6 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 		return err
 	}
 
-	// ToDo: implement a mechanism to resume migration from the last migrated resource in case of a failure
-	// process storage migration
 	err, failedMigration := svmc.runMigration(ctx, logger, *gvr, resourceMonitor, toBeProcessedSVM, listResourceVersion)
 	if err != nil {
 		return err
@@ -293,19 +285,19 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 		return err
 	}
 
-	logger.V(4).Info("Finished syncing svm resource", "key", key, "grf", gr.String(), "elapsed", time.Since(startTime))
+	logger.V(4).Info("Finished syncing svm resource", "key", key, "gr", toBeProcessedSVM.Spec.Resource.String(), "elapsed", time.Since(startTime))
 	return nil
 }
 
 func (svmc *SVMController) runMigration(ctx context.Context, logger klog.Logger, gvr schema.GroupVersionResource, resourceMonitor *garbagecollector.Monitor, toBeProcessedSVM *svmv1beta1.StorageVersionMigration, listResourceVersion string) (err error, failed bool) {
+	gvk, err := svmc.restMapper.KindFor(gvr)
+	if err != nil {
+		return err, true
+	}
 	for _, obj := range resourceMonitor.Store.List() {
 		accessor, err := meta.Accessor(obj)
 		if err != nil {
-			return err, false
-		}
-		gvk, err := svmc.restMapper.KindFor(gvr)
-		if err != nil {
-			return err, false
+			return err, true
 		}
 		rvCmp, err := resourceversion.CompareResourceVersion(accessor.GetResourceVersion(), listResourceVersion)
 		if err != nil {

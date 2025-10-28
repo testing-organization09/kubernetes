@@ -46,15 +46,7 @@ type StorageVersionMigrationSpec struct {
 	// The resource that is being migrated. The migrator sends requests to
 	// the endpoint serving the resource.
 	// Immutable.
-	Resource GroupResource `json:"resource" protobuf:"bytes,1,opt,name=resource"`
-}
-
-// The names of the group, the and the resource.
-type GroupResource struct {
-	// The name of the group.
-	Group string `json:"group,omitempty" protobuf:"bytes,1,opt,name=group"`
-	// The name of the resource.
-	Resource string `json:"resource,omitempty" protobuf:"bytes,2,opt,name=resource"`
+	Resource metav1.GroupResource `json:"resource" protobuf:"bytes,1,opt,name=resource"`
 }
 
 type MigrationConditionType string

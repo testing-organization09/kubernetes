@@ -49,15 +49,16 @@ var (
 )
 
 type mockGraphBuilder struct {
-	monitor *mockMonitor
-	err     error
+	monitor  *mockMonitor
+	notFound bool
+	err      error
 }
 
-func (m *mockGraphBuilder) GetMonitor(_ context.Context, _ schema.GroupVersionResource) (*garbagecollector.Monitor, error) {
+func (m *mockGraphBuilder) GetMonitor(_ context.Context, _ schema.GroupVersionResource) (*garbagecollector.Monitor, bool, error) {
 	if m.monitor != nil {
-		return &m.monitor.Monitor, m.err
+		return &m.monitor.Monitor, !m.notFound, m.err
 	}
-	return nil, m.err
+	return nil, !m.notFound, m.err
 }
 
 type mockMonitor struct {
@@ -116,7 +117,7 @@ func newSVM(name, resourceVersion string, conditions ...metav1.Condition) *svmv1
 			CreationTimestamp: metav1.Now(),
 		},
 		Spec: svmv1beta1.StorageVersionMigrationSpec{
-			Resource: svmv1beta1.GroupResource{
+			Resource: metav1.GroupResource{
 				Group:    testGVR.Group,
 				Resource: testGVR.Resource,
 			},
@@ -241,8 +242,8 @@ func TestSync(t *testing.T) {
 				return s
 			}(),
 			graphBuilder: &mockGraphBuilder{
-				monitor: nil,
-				err:     fmt.Errorf("not found"),
+				monitor:  newMockMonitor("99", []runtime.Object{}),
+				notFound: true,
 			},
 			expectErr: false,
 			expectKubeActions: []k8stesting.Action{

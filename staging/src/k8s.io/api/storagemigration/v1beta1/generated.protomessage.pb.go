@@ -21,8 +21,6 @@ limitations under the License.
 
 package v1beta1
 
-func (*GroupResource) ProtoMessage() {}
-
 func (*StorageVersionMigration) ProtoMessage() {}
 
 func (*StorageVersionMigrationList) ProtoMessage() {}

@@ -46,15 +46,7 @@ type StorageVersionMigrationSpec struct {
 	// The resource that is being migrated. The migrator sends requests to
 	// the endpoint serving the resource.
 	// Immutable.
-	Resource GroupResource
-}
-
-// The names of the group and the resource.
-type GroupResource struct {
-	// The name of the group.
-	Group string
-	// The name of the resource.
-	Resource string
+	Resource metav1.GroupResource
 }
 
 type MigrationConditionType string
