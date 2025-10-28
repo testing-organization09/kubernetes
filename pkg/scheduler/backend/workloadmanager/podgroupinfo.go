@@ -26,9 +26,10 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// defaultSchedulingTimeoutSeconds defines how long the gang pods should wait at the
+// DefaultSchedulingTimeoutSeconds defines how long the gang pods should wait at the
 // Permit stage for a quorum before being rejected.
-const defaultSchedulingTimeoutSeconds = 300
+// Variable is exported only for testing purposes.
+var DefaultSchedulingTimeoutSeconds = 300
 
 // podGroupKey uniquely identifies a specific instance of a PodGroup.
 type podGroupKey struct {
@@ -154,7 +155,7 @@ func (pgs *podGroupInfo) SchedulingTimeout() time.Duration {
 	// A new deadline is set if one doesn't exist, or if the old one has passed.
 	// This allows a new attempt to form a gang after a previous attempt timed out.
 	if pgs.schedulingDeadline == nil || pgs.schedulingDeadline.Before(time.Now()) {
-		pgs.schedulingDeadline = ptr.To(time.Now().Add(defaultSchedulingTimeoutSeconds * time.Second))
+		pgs.schedulingDeadline = ptr.To(time.Now().Add(time.Duration(DefaultSchedulingTimeoutSeconds) * time.Second))
 	}
 	return time.Until(*pgs.schedulingDeadline)
 }
