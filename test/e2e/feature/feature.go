@@ -456,10 +456,6 @@ var (
 	// (used for testing fine-grained SupplementalGroups control <https://kep.k8s.io/3619>)
 	SupplementalGroupsPolicy = framework.WithFeature(framework.ValidFeatures.Add("SupplementalGroupsPolicy"))
 
-	// Added to test Swap Feature
-	// This label should be used when testing KEP-2400 (Node Swap Support)
-	Swap = framework.WithFeature(framework.ValidFeatures.Add("NodeSwap"))
-
 	SystemNodeCriticalPod = framework.WithFeature(framework.ValidFeatures.Add("SystemNodeCriticalPod"))
 
 	// TODO: document the feature (owning SIG, when to use this feature for a test)
