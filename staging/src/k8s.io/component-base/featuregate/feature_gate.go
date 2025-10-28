@@ -349,7 +349,8 @@ func (f *featureGate) unsafeSetFromMap(enabled map[Feature]bool, m map[string]bo
 			enabled[key] = v
 			continue
 		}
-		if featureSpec.PreRelease == PreAlpha {
+		// it is ok to set PreAlpha feature to false
+		if featureSpec.PreRelease == PreAlpha && v {
 			errs = append(errs, fmt.Errorf("cannot set feature gate %v to %v, feature is PreAlpha at emulated version %s", k, v, emulationVersion.String()))
 			continue
 		}
