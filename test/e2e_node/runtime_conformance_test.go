@@ -61,13 +61,12 @@ var _ = SIGDescribe("Container Runtime Conformance Test", func() {
 				},
 			} {
 				var registryAddress string
+				var podNodes []string
 				ginkgo.BeforeEach(func(ctx context.Context) {
-					var cleanup func(context.Context) error
 					var err error
 					if testCase.setupRegisty {
-						registryAddress, cleanup, err = e2eregistry.SetupRegistryLabelNodes(ctx, f, true)
+						registryAddress, podNodes, err = e2eregistry.SetupRegistry(ctx, f, true)
 						framework.ExpectNoError(err)
-						ginkgo.DeferCleanup(cleanup)
 					}
 				})
 				ginkgo.AfterEach(func(ctx context.Context) {
@@ -89,7 +88,7 @@ var _ = SIGDescribe("Container Runtime Conformance Test", func() {
 						RestartPolicy: v1.RestartPolicyNever,
 					}
 					if testCase.setupRegisty {
-						container.NodeSelector = e2eregistry.PodNodeSelector(f)
+						container.NodeName = podNodes[0]
 					}
 
 					auth := e2eregistry.User1DockerSecret(registryAddress).Data[v1.DockerConfigJsonKey]

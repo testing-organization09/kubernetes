@@ -261,12 +261,10 @@ while true; do sleep 1; done
 		framework.Context("when running a container with a new image", framework.WithSerial(), func() {
 			var registryAddress string
 			ginkgo.BeforeEach(func(ctx context.Context) {
-				var cleanup func(context.Context) error
 				var err error
 
-				registryAddress, cleanup, err = e2eregistry.SetupRegistryLabelNodes(ctx, f, false)
+				registryAddress, _, err = e2eregistry.SetupRegistry(ctx, f, false)
 				framework.ExpectNoError(err)
-				ginkgo.DeferCleanup(cleanup)
 			})
 
 			ginkgo.AfterEach(func(ctx context.Context) {
@@ -279,7 +277,7 @@ while true; do sleep 1; done
 			// Images used for ConformanceContainer are not added into NodePrePullImageList, because this test is
 			// testing image pulling, these images don't need to be prepulled. The ImagePullPolicy
 			// is v1.PullAlways, so it won't be blocked by framework image pre-pull list check.
-			imagePullTest := func(ctx context.Context, image string, nodeSelector map[string]string, hasSecret bool, expectedPhase v1.PodPhase, expectedPullStatus bool) {
+			imagePullTest := func(ctx context.Context, image string, hasSecret bool, expectedPhase v1.PodPhase, expectedPullStatus bool) {
 				container := ConformanceContainer{
 					PodClient: e2epod.NewPodClient(f),
 					Container: v1.Container{
@@ -288,7 +286,6 @@ while true; do sleep 1; done
 						ImagePullPolicy: v1.PullAlways,
 					},
 					RestartPolicy: v1.RestartPolicyNever,
-					NodeSelector:  nodeSelector,
 				}
 				if hasSecret {
 					secret := e2eregistry.User1DockerSecret(registryAddress)
@@ -370,22 +367,22 @@ while true; do sleep 1; done
 
 			f.It("should not be able to pull image from invalid registry", f.WithNodeConformance(), func(ctx context.Context) {
 				image := imageutils.GetE2EImage(imageutils.InvalidRegistryImage)
-				imagePullTest(ctx, image, e2eregistry.PodNodeSelector(f), false, v1.PodPending, true)
+				imagePullTest(ctx, image, false, v1.PodPending, true)
 			})
 
 			f.It("should be able to pull image", f.WithNodeConformance(), func(ctx context.Context) {
 				image := imageutils.GetE2EImage(imageutils.Agnhost)
-				imagePullTest(ctx, image, e2eregistry.PodNodeSelector(f), false, v1.PodRunning, false)
+				imagePullTest(ctx, image, false, v1.PodRunning, false)
 			})
 
 			f.It("should not be able to pull from private registry without secret", f.WithNodeConformance(), func(ctx context.Context) {
 				image := registryAddress + "/pause:testing"
-				imagePullTest(ctx, image, e2eregistry.PodNodeSelector(f), false, v1.PodPending, true)
+				imagePullTest(ctx, image, false, v1.PodPending, true)
 			})
 
 			f.It("should be able to pull from private registry with secret", f.WithNodeConformance(), func(ctx context.Context) {
 				image := registryAddress + "/pause:testing"
-				imagePullTest(ctx, image, e2eregistry.PodNodeSelector(f), true, v1.PodRunning, false)
+				imagePullTest(ctx, image, true, v1.PodRunning, false)
 			})
 		})
 	})
