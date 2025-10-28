@@ -14,14 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package httputil
+package negotiate
 
 import (
-	"fmt"
-	"net/http"
-
-	"github.com/munnerz/goautoneg"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -31,7 +26,20 @@ type StatuszEndpointRestrictions struct{}
 
 // AllowsMediaTypeTransform checks if the provided GVK is supported for structured z-page responses.
 func (StatuszEndpointRestrictions) AllowsMediaTypeTransform(mimeType string, mimeSubType string, gvk *schema.GroupVersionKind) bool {
+	if mimeType == "text" && mimeSubType == "plain" {
+		return true
+	}
 	return isStructured(gvk)
+}
+
+// AllowsServerVersion checks if the provided server version is supported for structured z-page responses.
+func (StatuszEndpointRestrictions) AllowsServerVersion(string) bool {
+	return false
+}
+
+// AllowsStreamSchema checks if the provided stream schema is supported for structured z-page responses.
+func (StatuszEndpointRestrictions) AllowsStreamSchema(s string) bool {
+	return false
 }
 
 func isStructured(gvk *schema.GroupVersionKind) bool {
@@ -45,38 +53,4 @@ func isStructured(gvk *schema.GroupVersionKind) bool {
 	}
 
 	return false
-}
-
-func NegotiateMediaType(r *http.Request, serializer runtime.NegotiatedSerializer, restrictions StatuszEndpointRestrictions) (runtime.SerializerInfo, *schema.GroupVersionKind, error) {
-	accepted := serializer.SupportedMediaTypes()
-	header := r.Header.Get("Accept")
-
-	clauses := goautoneg.ParseAccept(header)
-	for _, clause := range clauses {
-		mediaType := clause.Type + "/" + clause.SubType
-		for _, info := range accepted {
-			if info.MediaType == mediaType {
-				convertGVK := extractGVK(clause.Params)
-				if restrictions.AllowsMediaTypeTransform(info.MediaType, "", convertGVK) {
-					return info, convertGVK, nil
-				}
-
-				// Invalid clause (e.g., missing g/v/as or wrong GVK).
-				break
-			}
-		}
-	}
-
-	return runtime.SerializerInfo{}, nil, fmt.Errorf("no acceptable media type found or all clauses missing required g, v, as params")
-}
-
-func extractGVK(params map[string]string) *schema.GroupVersionKind {
-	if params["as"] != "" || params["g"] != "" || params["v"] != "" {
-		return &schema.GroupVersionKind{
-			Kind:    params["as"],
-			Group:   params["g"],
-			Version: params["v"],
-		}
-	}
-	return nil
 }

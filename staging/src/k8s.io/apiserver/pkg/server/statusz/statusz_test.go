@@ -26,10 +26,11 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"k8s.io/apimachinery/pkg/util/version"
 
-	v1alpha1 "k8s.io/component-base/zpages/statusz/api/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	v1alpha1 "k8s.io/apiserver/pkg/server/statusz/api/v1alpha1"
 )
 
 const wantTmpl = `
@@ -113,8 +114,8 @@ func TestHandleStatusz(t *testing.T) {
 			wantStatusCode: http.StatusOK,
 			wantJSONBody: &v1alpha1.Statusz{
 				TypeMeta: metav1.TypeMeta{
-					Kind:       Kind,
-					APIVersion: fmt.Sprintf("%s/%s", GroupName, Version),
+					Kind:       kind,
+					APIVersion: fmt.Sprintf("%s/%s", groupName, versionName),
 				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-server",
@@ -211,6 +212,28 @@ func TestHandleStatusz(t *testing.T) {
 			),
 		},
 		{
+			name:          "bad json header fall back wildcard",
+			acceptHeader:  "application/json;v=foo;g=config.k8s.io;as=Statusz,*/*",
+			componentName: "test-server",
+			registry: fakeRegistry{
+				startTime:    fakeStartTime,
+				goVer:        fakeGoVersion,
+				binaryVer:    fakeBinaryVersion,
+				emulationVer: fakeEmulationVersion,
+				listedPaths:  fakeListedPaths,
+			},
+			wantStatusCode: http.StatusOK,
+			wantBody: fmt.Sprintf(
+				wantTmpl,
+				"test-server",
+				fakeStartTime.Format(time.UnixDate),
+				fakeUptime,
+				fakeGoVersion,
+				fakeBinaryVersion,
+				fakeEmulationVersion,
+			),
+		},
+		{
 			name:          "deprecated version request",
 			acceptHeader:  "application/json;v=v1alpha1;g=config.k8s.io;as=Statusz",
 			componentName: "test-server",
@@ -227,8 +250,8 @@ func TestHandleStatusz(t *testing.T) {
 			wantStatusCode: http.StatusOK,
 			wantJSONBody: &v1alpha1.Statusz{
 				TypeMeta: metav1.TypeMeta{
-					Kind:       Kind,
-					APIVersion: fmt.Sprintf("%s/%s", GroupName, Version),
+					Kind:       kind,
+					APIVersion: fmt.Sprintf("%s/%s", groupName, versionName),
 				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-server",
