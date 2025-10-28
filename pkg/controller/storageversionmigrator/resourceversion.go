@@ -60,7 +60,7 @@ type ResourceVersionController struct {
 	svmSynced       cache.InformerSynced
 	queue           workqueue.TypedRateLimitingInterface[string]
 	kubeClient      clientset.Interface
-	mapper          meta.ResettableRESTMapper
+	mapper          meta.RESTMapper
 }
 
 func NewResourceVersionController(
@@ -69,7 +69,7 @@ func NewResourceVersionController(
 	discoveryClient discovery.DiscoveryInterface,
 	metadataClient metadata.Interface,
 	svmInformer svminformers.StorageVersionMigrationInformer,
-	mapper meta.ResettableRESTMapper,
+	mapper meta.RESTMapper,
 ) *ResourceVersionController {
 	logger := klog.FromContext(ctx)
 
@@ -223,7 +223,7 @@ func (rv *ResourceVersionController) sync(ctx context.Context, key string) error
 	// Compare the resource version against itself, if it fails then it is not a
 	// well formed RV and we should fail migration.
 	if _, err := resourceversion.CompareResourceVersion(latestRV, latestRV); err != nil {
-		err := fmt.Errorf("latest resourceVersion for %s is empty", gvr.String())
+		err := fmt.Errorf("latest resourceVersion for %s is not valid", gvr.String())
 		return rv.failMigration(ctx, toBeProcessedSVM, err.Error())
 	}
 	toBeProcessedSVM.Status.ResourceVersion = latestRV
