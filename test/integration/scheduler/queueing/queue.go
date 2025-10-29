@@ -22,16 +22,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
+	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
+	ndffeatures "k8s.io/component-helpers/nodedeclaredfeatures/features"
+	ndftesting "k8s.io/component-helpers/nodedeclaredfeatures/testing"
 	"k8s.io/component-helpers/storage/volume"
 	configv1 "k8s.io/kube-scheduler/config/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -89,6 +94,10 @@ type CoreResourceEnqueueTestCase struct {
 	// EnabledRAExtendedResource indicates wether the test case should run with feature gate
 	// DRAExtendedResource enabled or not.
 	EnableDRAExtendedResource bool
+	// EnableNodeDeclaredFeatures indicates if the test case runs with the NodeDeclaredFeatures feature gate enabled.
+	EnableNodeDeclaredFeatures bool
+	// NodeDeclaredFeatures is a function to return a list of features to mock
+	SetupNodeDeclaredFeatures func(t *testing.T) []ndf.Feature
 }
 
 var (
@@ -2410,6 +2419,203 @@ var CoreResourceEnqueueTestCases = []*CoreResourceEnqueueTestCase{
 		WantRequeuedPods:          sets.New("pod1"),
 		EnableSchedulingQueueHint: sets.New(true),
 	},
+	{
+		Name:                       "NodeDeclaredFeatures:pod becomes schedulable after node update with required feature",
+		EnableNodeDeclaredFeatures: true,
+		EnablePlugins:              []string{names.NodeDeclaredFeatures},
+		InitialNodes: []*v1.Node{
+			func() *v1.Node {
+				node := st.MakeNode().Name("node-1").Obj()
+				node.Status.DeclaredFeatures = []string{}
+				return node
+			}(),
+		},
+		Pods: []*v1.Pod{
+			func() *v1.Pod {
+				pod := st.MakePod().Name("pod1").Container("pause").Obj()
+				var tolerationsSeconds100 int64 = 100
+				pod.Spec.Tolerations = []v1.Toleration{{
+					Key:               "node.kubernetes.io/feature",
+					Effect:            v1.TaintEffectNoExecute,
+					TolerationSeconds: &tolerationsSeconds100,
+				}}
+				return pod
+			}(),
+		},
+		TriggerFn: func(testCtx *testutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
+			node, err := testCtx.ClientSet.CoreV1().Nodes().Get(testCtx.Ctx, "node-1", metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			updatedNode := node.DeepCopy()
+			updatedNode.Status.DeclaredFeatures = []string{"FeatureA"}
+			if _, err := testCtx.ClientSet.CoreV1().Nodes().UpdateStatus(testCtx.Ctx, updatedNode, metav1.UpdateOptions{}); err != nil {
+				return nil, fmt.Errorf("failed to update node status: %w", err)
+			}
+			return map[fwk.ClusterEvent]uint64{{Resource: fwk.Node, ActionType: fwk.UpdateNodeDeclaredFeature}: 1}, nil
+		},
+		WantRequeuedPods: sets.New("pod1"),
+		SetupNodeDeclaredFeatures: func(t *testing.T) []ndf.Feature {
+			m := ndftesting.NewMockFeature(t)
+			m.EXPECT().Name().Return("FeatureA").Maybe()
+			m.EXPECT().InferForScheduling(mock.Anything).RunAndReturn(func(podInfo *ndf.PodInfo) bool {
+				return len(podInfo.Pod.Spec.Tolerations) > 0 && podInfo.Pod.Spec.Tolerations[0].TolerationSeconds != nil &&
+					*podInfo.Pod.Spec.Tolerations[0].TolerationSeconds > 0
+			})
+			m.EXPECT().MinVersion().Return(nil).Maybe()
+			m.EXPECT().MaxVersion().Return(nil).Maybe()
+			return []ndf.Feature{m}
+		},
+	},
+	{
+		Name:                       "NodeDeclaredFeatures:pod remains unschedulable after node update that does not update declared features",
+		EnableNodeDeclaredFeatures: true,
+		EnablePlugins:              []string{names.NodeDeclaredFeatures},
+		InitialNodes: []*v1.Node{
+			func() *v1.Node {
+				node := st.MakeNode().Name("node-1").Obj()
+				node.Status.DeclaredFeatures = []string{}
+				return node
+			}(),
+		},
+		Pods: []*v1.Pod{
+			func() *v1.Pod {
+				pod := st.MakePod().Name("pod1").Container("pause").Obj()
+				var tolerationsSeconds100 int64 = 100
+				pod.Spec.Tolerations = []v1.Toleration{{
+					Key:               "node.kubernetes.io/feature",
+					Effect:            v1.TaintEffectNoExecute,
+					TolerationSeconds: &tolerationsSeconds100,
+				}}
+				return pod
+			}(),
+		},
+		TriggerFn: func(testCtx *testutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
+			node, err := testCtx.ClientSet.CoreV1().Nodes().Get(testCtx.Ctx, "node-1", metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			updatedNode := node.DeepCopy()
+			if updatedNode.Labels == nil {
+				updatedNode.Labels = make(map[string]string)
+			}
+			updatedNode.Labels["foo"] = "bar"
+			if _, err := testCtx.ClientSet.CoreV1().Nodes().Update(testCtx.Ctx, updatedNode, metav1.UpdateOptions{}); err != nil {
+				return nil, fmt.Errorf("failed to update node status: %w", err)
+			}
+			return map[fwk.ClusterEvent]uint64{{Resource: fwk.Node, ActionType: fwk.UpdateNodeDeclaredFeature}: 0}, nil
+		},
+		WantRequeuedPods: sets.Set[string]{},
+		SetupNodeDeclaredFeatures: func(t *testing.T) []ndf.Feature {
+			m := ndftesting.NewMockFeature(t)
+			m.EXPECT().Name().Return("FeatureA").Maybe()
+			m.EXPECT().InferForScheduling(mock.Anything).RunAndReturn(func(podInfo *ndf.PodInfo) bool {
+				return len(podInfo.Pod.Spec.Tolerations) > 0 && podInfo.Pod.Spec.Tolerations[0].TolerationSeconds != nil &&
+					*podInfo.Pod.Spec.Tolerations[0].TolerationSeconds > 0
+			})
+			m.EXPECT().MinVersion().Return(nil).Maybe()
+			m.EXPECT().MaxVersion().Return(nil).Maybe()
+			return []ndf.Feature{m}
+		},
+	},
+	{
+		Name:                       "NodeDeclaredFeatures:pod becomes schedulable after pod update that removes feature requirement",
+		EnableNodeDeclaredFeatures: true,
+		EnablePlugins:              []string{names.NodeDeclaredFeatures},
+		InitialNodes: []*v1.Node{
+			func() *v1.Node {
+				node := st.MakeNode().Name("node-1").Obj()
+				node.Status.DeclaredFeatures = []string{}
+				return node
+			}(),
+		},
+		Pods: []*v1.Pod{
+			func() *v1.Pod {
+				pod := st.MakePod().Name("pod1").Container("pause").Obj()
+				var tolerationsSeconds100 int64 = 100
+				pod.Spec.Tolerations = []v1.Toleration{{
+					Key:               "node.kubernetes.io/feature",
+					Effect:            v1.TaintEffectNoExecute,
+					TolerationSeconds: &tolerationsSeconds100,
+				}}
+				return pod
+			}(),
+		},
+		TriggerFn: func(testCtx *testutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
+			pod, err := testCtx.ClientSet.CoreV1().Pods(testCtx.NS.Name).Get(testCtx.Ctx, "pod1", metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			updatedPod := pod.DeepCopy()
+			var tolerationsSeconds0 int64 = 0
+			updatedPod.Spec.Tolerations[0].TolerationSeconds = &tolerationsSeconds0
+			if _, err := testCtx.ClientSet.CoreV1().Pods(testCtx.NS.Name).Update(testCtx.Ctx, updatedPod, metav1.UpdateOptions{}); err != nil {
+				return nil, err
+			}
+			return map[fwk.ClusterEvent]uint64{{Resource: unschedulablePod, ActionType: fwk.Update}: 1}, nil
+		},
+		WantRequeuedPods: sets.New("pod1"),
+		SetupNodeDeclaredFeatures: func(t *testing.T) []ndf.Feature {
+			m := ndftesting.NewMockFeature(t)
+			m.EXPECT().Name().Return("FeatureA").Maybe()
+			m.EXPECT().InferForScheduling(mock.Anything).RunAndReturn(func(podInfo *ndf.PodInfo) bool {
+				return len(podInfo.Pod.Spec.Tolerations) > 0 && podInfo.Pod.Spec.Tolerations[0].TolerationSeconds != nil &&
+					*podInfo.Pod.Spec.Tolerations[0].TolerationSeconds > 0
+			})
+			m.EXPECT().MinVersion().Return(nil).Maybe()
+			m.EXPECT().MaxVersion().Return(nil).Maybe()
+			return []ndf.Feature{m}
+		},
+	},
+	{
+		Name:                       "NodeDeclaredFeatures:pod remains unschedulable after pod update that does not remove feature requirement",
+		EnableNodeDeclaredFeatures: true,
+		EnablePlugins:              []string{names.NodeDeclaredFeatures},
+		InitialNodes: []*v1.Node{
+			func() *v1.Node {
+				node := st.MakeNode().Name("node-1").Obj()
+				node.Status.DeclaredFeatures = []string{}
+				return node
+			}(),
+		},
+		Pods: []*v1.Pod{
+			func() *v1.Pod {
+				pod := st.MakePod().Name("pod1").Container("pause").Obj()
+				var tolerationsSeconds100 int64 = 100
+				pod.Spec.Tolerations = []v1.Toleration{{
+					Key:               "node.kubernetes.io/feature",
+					Effect:            v1.TaintEffectNoExecute,
+					TolerationSeconds: &tolerationsSeconds100,
+				}}
+				return pod
+			}(),
+		},
+		TriggerFn: func(testCtx *testutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
+			pod, err := testCtx.ClientSet.CoreV1().Pods(testCtx.NS.Name).Get(testCtx.Ctx, "pod1", metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			updatedPod := pod.DeepCopy()
+			var tolerationsSeconds200 int64 = 200
+			updatedPod.Spec.Tolerations[0].TolerationSeconds = &tolerationsSeconds200
+			if _, err := testCtx.ClientSet.CoreV1().Pods(testCtx.NS.Name).Update(testCtx.Ctx, updatedPod, metav1.UpdateOptions{}); err != nil {
+				return nil, err
+			}
+			return map[fwk.ClusterEvent]uint64{{Resource: unschedulablePod, ActionType: fwk.Update}: 1}, nil
+		},
+		WantRequeuedPods: sets.Set[string]{},
+		SetupNodeDeclaredFeatures: func(t *testing.T) []ndf.Feature {
+			m := ndftesting.NewMockFeature(t)
+			m.EXPECT().Name().Return("FeatureA").Maybe()
+			m.EXPECT().InferForScheduling(mock.Anything).RunAndReturn(func(podInfo *ndf.PodInfo) bool {
+				return len(podInfo.Pod.Spec.Tolerations) > 0 && podInfo.Pod.Spec.Tolerations[0].TolerationSeconds != nil &&
+					*podInfo.Pod.Spec.Tolerations[0].TolerationSeconds > 0
+			})
+			m.EXPECT().MinVersion().Return(nil).Maybe()
+			m.EXPECT().MaxVersion().Return(nil).Maybe()
+			return []ndf.Feature{m}
+		},
+	},
 }
 
 // TestCoreResourceEnqueue verify Pods failed by in-tree default plugins can be
@@ -2420,6 +2626,19 @@ func RunTestCoreResourceEnqueue(t *testing.T, tt *CoreResourceEnqueueTestCase) {
 	if tt.EnableDRAExtendedResource {
 		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, true)
 	}
+	if tt.EnableNodeDeclaredFeatures {
+		emulatedVersion := utilfeature.DefaultMutableFeatureGate.EmulationVersion()
+		if emulatedVersion != nil && emulatedVersion.LessThan(version.MustParse("v1.35.0")) {
+			t.Skipf("Skipping test %q. NodeDeclaredFeatures cannot be run with emulated version %s", tt.Name, emulatedVersion.String())
+		}
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, true)
+		originalAllFeatures := ndffeatures.AllFeatures
+		ndffeatures.AllFeatures = tt.SetupNodeDeclaredFeatures(t)
+		defer func() {
+			ndffeatures.AllFeatures = originalAllFeatures
+		}()
+	}
+
 	logger, _ := ktesting.NewTestContext(t)
 
 	opts := []scheduler.Option{scheduler.WithPodInitialBackoffSeconds(0), scheduler.WithPodMaxBackoffSeconds(0)}
