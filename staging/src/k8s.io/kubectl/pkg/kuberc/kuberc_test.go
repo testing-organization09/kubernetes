@@ -31,6 +31,8 @@ import (
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/kubectl/pkg/config"
 )
 
@@ -2921,4 +2923,80 @@ unknownField: value`,
 			}
 		})
 	}
+}
+
+func TestApplyPluginPolicy(t *testing.T) {
+	tmpDir := t.TempDir()
+	kubeconfigData := `
+apiVersion: v1
+clusters:
+- cluster:
+    server: https://example.test:443
+  name: foo
+contexts:
+- context:
+    cluster: foo
+    user: me
+  name: foo
+current-context: foo
+kind: Config
+preferences: {}
+users:
+- name: me
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      args:
+      - get-token
+      - --login
+      command: foo
+      installHint: |2
+
+        kubelogin is not installed which is required to connect to AAD enabled cluster.
+
+        To learn more, please go to https://aka.ms/aks/kubelogin
+      provideClusterInfo: false`
+
+	kubeconfig := filepath.Join(tmpDir, "kubeconfig")
+	err := os.WriteFile(kubeconfig, []byte(kubeconfigData), 0o644)
+	require.NoError(t, err, "writing fake kubeconfig")
+
+	rootCmd := &cobra.Command{
+		Use: "root",
+	}
+
+	args := []string{"placeholder", "two"}
+
+	opts := genericclioptions.NewConfigFlags(false)
+	opts.KubeConfig = &kubeconfig
+
+	p := NewPreferences()
+	pref, ok := p.(*Preferences)
+	require.True(t, ok, "preference type")
+
+	pref.getPreferencesFunc = func(_ string, _ io.Writer) (*config.Preference, error) {
+		return &config.Preference{
+			CredPluginPolicy: "foo",
+			CredPluginAllowlist: clientcmdapi.Allowlist{
+				clientcmdapi.AllowlistEntry{
+					Name: "bar",
+				},
+				clientcmdapi.AllowlistEntry{
+					Name: "baz",
+				},
+			},
+		}, nil
+	}
+
+	p.ApplyPluginPolicy(opts)
+	_, err = p.Apply(rootCmd, args, io.Discard)
+	require.NoError(t, err, "error applying preferences")
+
+	cfg, err := opts.ToRESTConfig()
+	require.NoError(t, err, "unexpected error")
+	require.NotNil(t, cfg, "rest config")
+	require.NotNil(t, cfg.ExecProvider, "exec config")
+	require.Equal(t, clientcmdapi.PolicyType("foo"), cfg.ExecProvider.PluginPolicy.PolicyType)
+	require.Equal(t, "bar", cfg.ExecProvider.PluginPolicy.Allowlist[0].Name)
+	require.Equal(t, "baz", cfg.ExecProvider.PluginPolicy.Allowlist[1].Name)
 }

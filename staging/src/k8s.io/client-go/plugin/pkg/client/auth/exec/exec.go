@@ -75,6 +75,11 @@ var (
 		clientauthenticationv1beta1.SchemeGroupVersion.String(): clientauthenticationv1beta1.SchemeGroupVersion,
 		clientauthenticationv1.SchemeGroupVersion.String():      clientauthenticationv1.SchemeGroupVersion,
 	}
+
+	errInvalidAPIVersion     = errors.New("exec plugin: invalid apiVersion")
+	errPolicyDenyAll         = errors.New("plugin policy set to `DenyAll`")
+	errAllowlistEntryIsEmpty = errors.New("allowlist entry is empty")
+	errCredPluginNotFound    = errors.New("could not resolve path of exec plugin command")
 )
 
 func newCache() *cache {
@@ -168,7 +173,7 @@ func newAuthenticator(c *cache, isTerminalFunc func(int) bool, config *api.ExecC
 
 	gv, ok := apiVersions[config.APIVersion]
 	if !ok {
-		return nil, fmt.Errorf("exec plugin: invalid apiVersion %q", config.APIVersion)
+		return nil, fmt.Errorf("%w %q", errInvalidAPIVersion, config.APIVersion)
 	}
 
 	connTracker := connrotation.NewConnectionTracker()
@@ -183,6 +188,8 @@ func newAuthenticator(c *cache, isTerminalFunc func(int) bool, config *api.ExecC
 		group:              gv,
 		cluster:            cluster,
 		provideClusterInfo: config.ProvideClusterInfo,
+
+		execPluginPolicy: &config.PluginPolicy,
 
 		installHint: config.InstallHint,
 		sometimes: &sometimes{
@@ -250,6 +257,9 @@ type Authenticator struct {
 	cluster            *clientauthentication.Cluster
 	provideClusterInfo bool
 
+	// Set by the allowlist config
+	execPluginPolicy *api.PluginPolicy
+
 	// Used to avoid log spew by rate limiting install hint printing. We didn't do
 	// this by interval based rate limiting alone since that way may have prevented
 	// the install hint from showing up for kubectl users.
@@ -279,6 +289,55 @@ type Authenticator struct {
 	// dial is used for clients which do not specify a custom dialer
 	// it is comparable to support TLS config caching
 	dial *transport.DialHolder
+}
+
+// `allowsPlugin` determines whether or not the executable specified in its argument
+// may run according to the credential plugin policy. If the plugin is allowed,
+// `nil` is returned. If the plugin is not allowed, an error must be returned
+// explaining why.
+func (a *Authenticator) allowsPlugin(cmd string) error {
+	if a.execPluginPolicy == nil {
+		return nil
+	}
+
+	// validates policy and allowlist
+	if err := a.validatePluginPolicy(); err != nil {
+		return err
+	}
+
+	switch a.execPluginPolicy.PolicyType {
+	case api.PluginPolicyUnspecified:
+		// Required for backward compatibility
+		return nil
+	case api.PluginPolicyAllowAll:
+		return nil
+	case api.PluginPolicyDenyAll:
+		return fmt.Errorf("plugin %q not allowed: policy set to %w", cmd, errPolicyDenyAll)
+	case api.PluginPolicyAllowlist:
+		return a.checkAllowlist(cmd)
+	default:
+		panic("unreachable: error will be returned by validatePluginPolicy")
+	}
+
+}
+
+func (a *Authenticator) checkAllowlist(cmd string) error {
+	pluginAbsPath, err := exec.LookPath(cmd)
+	if err != nil {
+		return fmt.Errorf("%w: %q", errCredPluginNotFound, cmd)
+	}
+
+	errs := make([]error, 0, len(a.execPluginPolicy.Allowlist))
+	for _, entry := range a.execPluginPolicy.Allowlist {
+		err := itemGreenlights(&entry, pluginAbsPath)
+		if err == nil {
+			return nil
+		}
+
+		errs = append(errs, err)
+	}
+
+	return fmt.Errorf("%q is not permitted by the credential plugin allowlist\n%w", pluginAbsPath, errors.Join(errs...))
 }
 
 type credentials struct {
@@ -441,6 +500,10 @@ func (a *Authenticator) refreshCredsLocked() error {
 		cmd.Stdin = a.stdin
 	}
 
+	if err := a.allowsPlugin(a.cmd); err != nil {
+		return err
+	}
+
 	err = cmd.Run()
 	incrementCallsMetric(err)
 	if err != nil {
@@ -544,4 +607,58 @@ func (a *Authenticator) wrapCmdRunErrorLocked(err error) error {
 	default:
 		return fmt.Errorf("exec: %v", err)
 	}
+}
+
+// alEntry MUST be non-nil
+func itemGreenlights(alEntry *api.AllowlistEntry, pluginAbsPath string) error {
+	// if no fields are specified, this is a user error. To avoid fail-open
+	// behavior, an empty entry must not allow anything.
+	if *alEntry == api.EmptyAllowlistEntry {
+		return errAllowlistEntryIsEmpty
+	}
+
+	if entryName := alEntry.Name; len(entryName) > 0 {
+		entryAbsPath, err := exec.LookPath(entryName)
+		if err != nil || pluginAbsPath != entryAbsPath {
+			return fmt.Errorf("allowlist entry %q is not a match for %q", entryName, pluginAbsPath)
+		}
+	}
+
+	return nil
+
+}
+
+func (a *Authenticator) validatePluginPolicy() error {
+	switch a.execPluginPolicy.PolicyType {
+	case api.PluginPolicyUnspecified, api.PluginPolicyAllowAll, api.PluginPolicyDenyAll:
+		if a.execPluginPolicy.Allowlist != nil {
+			return fmt.Errorf("misconfigured credential plugin allowlist: plugin policy is %q but allowlist is non-nil", a.execPluginPolicy.PolicyType)
+		}
+		return nil
+	case api.PluginPolicyAllowlist:
+		return validateAllowlist(a.execPluginPolicy.Allowlist)
+	default:
+		return fmt.Errorf("illegal plugin policy: %q", a.execPluginPolicy.PolicyType)
+	}
+}
+
+func validateAllowlist(list api.Allowlist) error {
+	// This will be the case if the user has misspelled the field name for the
+	// allowlist. Because this is a security knob, fail immediately rather than
+	// proceed when the user has made a mistake.
+	if list == nil {
+		return fmt.Errorf("credential plugin policy set to %q, but allowlist is unspecified", api.PluginPolicyAllowlist)
+	}
+
+	if len(list) == 0 {
+		return fmt.Errorf("credential plugin policy set to %q, but allowlist is empty; use %q policy instead", api.PluginPolicyAllowlist, api.PluginPolicyDenyAll)
+	}
+
+	for i, item := range list {
+		if item == api.EmptyAllowlistEntry {
+			return fmt.Errorf("misconfigured credential plugin allowlist: empty allowlist entry #%d", i+1)
+		}
+	}
+
+	return nil
 }

@@ -29,7 +29,10 @@ import (
 	"github.com/spf13/pflag"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/homedir"
 	"k8s.io/kubectl/pkg/config"
 )
@@ -51,23 +54,31 @@ var (
 // arguments based on user's kuberc configuration.
 type PreferencesHandler interface {
 	AddFlags(flags *pflag.FlagSet)
+	ApplyPluginPolicy(*genericclioptions.ConfigFlags)
 	Apply(rootCmd *cobra.Command, args []string, errOut io.Writer) ([]string, error)
 }
 
 // Preferences stores the kuberc file coming either from environment variable
 // or file from set in flag or the default kuberc path.
 type Preferences struct {
-	getPreferencesFunc func(kuberc string, errOut io.Writer) (*config.Preference, error)
-
-	aliases map[string]struct{}
+	getPreferencesFunc func(kuberc string, errOut io.Writer) (*config.Preference, error) // DefaultGetPreferences
+	aliases            map[string]struct{}
+	pluginPolicy       clientcmdapi.PluginPolicy
 }
+
+var _ PreferencesHandler = &Preferences{}
+
+// var _ = ([]clientcmdapi.)
 
 // NewPreferences returns initialized Prefrences object.
 func NewPreferences() PreferencesHandler {
-	return &Preferences{
+	p := &Preferences{
 		getPreferencesFunc: DefaultGetPreferences,
 		aliases:            make(map[string]struct{}),
+		pluginPolicy:       clientcmdapi.PluginPolicy{},
 	}
+
+	return p
 }
 
 type aliasing struct {
@@ -108,6 +119,8 @@ func (p *Preferences) Apply(rootCmd *cobra.Command, args []string, errOut io.Wri
 		return args, err
 	}
 
+	p.applyPluginPolicy(kuberc)
+
 	args, err = p.applyAliases(rootCmd, kuberc, args, errOut)
 	if err != nil {
 		return args, err
@@ -117,6 +130,16 @@ func (p *Preferences) Apply(rootCmd *cobra.Command, args []string, errOut io.Wri
 		return args, err
 	}
 	return args, nil
+}
+
+// `applyPluginPolicy` passes the values unaltered to their destination. To
+// prevent excessive coupling, logic to handle those values is further down the
+// stack.
+func (p *Preferences) applyPluginPolicy(kuberc *config.Preference) {
+	p.pluginPolicy.PolicyType = kuberc.CredPluginPolicy
+	if kuberc.CredPluginAllowlist != nil {
+		p.pluginPolicy.Allowlist = kuberc.CredPluginAllowlist
+	}
 }
 
 // applyOverrides finds the command and sets the defaulted flag values in kuberc.
@@ -131,7 +154,9 @@ func (p *Preferences) applyOverrides(rootCmd *cobra.Command, kuberc *config.Pref
 		parsedCmds := strings.Fields(c.Command)
 		overrideCmd, _, err := rootCmd.Find(parsedCmds)
 		if err != nil {
-			fmt.Fprintf(errOut, "Warning: command %q not found to set kuberc override\n", c.Command)
+			if _, err := fmt.Fprintf(errOut, "Warning: command %q not found to set kuberc override\n", c.Command); err != nil {
+				return err
+			}
 			continue
 		}
 		if overrideCmd.Name() != cmd.Name() {
@@ -209,7 +234,9 @@ func (p *Preferences) applyAliases(rootCmd *cobra.Command, kuberc *config.Prefer
 
 		// do not allow shadowing built-ins
 		if _, _, err := rootCmd.Find([]string{alias.Name}); err == nil {
-			fmt.Fprintf(errOut, "Warning: Setting alias %q to a built-in command is not supported\n", alias.Name)
+			if _, err := fmt.Fprintf(errOut, "Warning: Setting alias %q to a built-in command is not supported\n", alias.Name); err != nil {
+				return args, err
+			}
 			break
 		}
 
@@ -305,6 +332,19 @@ func (p *Preferences) applyAliases(rootCmd *cobra.Command, kuberc *config.Prefer
 	}
 
 	return args, nil
+}
+
+func (p *Preferences) ApplyPluginPolicy(configFlags *genericclioptions.ConfigFlags) {
+	// if p.pluginPolicy.PolicyType == clientcmdapi.PluginPolicyUnspecified {
+	//     p.pluginPolicy.PolicyType = client
+	// }
+	configFlags.WithWrapConfigFn(func(c *rest.Config) *rest.Config {
+		if c.ExecProvider != nil {
+			c.ExecProvider.PluginPolicy = p.pluginPolicy
+		}
+
+		return c
+	})
 }
 
 // DefaultGetPreferences returns KubeRCConfiguration.
