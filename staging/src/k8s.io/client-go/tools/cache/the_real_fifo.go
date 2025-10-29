@@ -23,6 +23,7 @@ import (
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	clientgofeaturegate "k8s.io/client-go/features"
 	utiltrace "k8s.io/utils/trace"
 )
 
@@ -43,7 +44,12 @@ type RealFIFOOptions struct {
 	// If set, will be called for objects before enqueueing them. Please
 	// see the comment on TransformFunc for details.
 	Transformer TransformFunc
+	BatchSize   int
 }
+
+const (
+	defaultBatchSize = 1000
+)
 
 // RealFIFO is a Queue in which every notification from the Reflector is passed
 // in order to the Queue via Pop.
@@ -77,6 +83,9 @@ type RealFIFO struct {
 
 	// Called with every object if non-nil.
 	transformer TransformFunc
+
+	// batchSize determines the maximum number of objects we can combine into a batch.
+	batchSize int
 }
 
 var (
@@ -225,16 +234,14 @@ func (f *RealFIFO) Pop(process PopProcessFunc) (interface{}, error) {
 
 		f.cond.Wait()
 	}
-
 	isInInitialList := !f.hasSynced_locked()
+	var deltas interface{}
 	item := f.items[0]
-	// The underlying array still exists and references this object, so the object will not be garbage collected unless we zero the reference.
-	f.items[0] = Delta{}
-	f.items = f.items[1:]
-	if f.initialPopulationCount > 0 {
-		f.initialPopulationCount--
+	if clientgofeaturegate.FeatureGates().Enabled(clientgofeaturegate.InOrderInformersBatchProcess) {
+		deltas = f.popByBatchLocked()
+	} else {
+		deltas = f.popLocked()
 	}
-
 	// Only log traces if the queue depth is greater than 10 and it takes more than
 	// 100 milliseconds to process one item from the queue.
 	// Queue depth never goes high because processing an item is locking the queue,
@@ -248,10 +255,48 @@ func (f *RealFIFO) Pop(process PopProcessFunc) (interface{}, error) {
 			utiltrace.Field{Key: "Reason", Value: "slow event handlers blocking the queue"})
 		defer trace.LogIfLong(100 * time.Millisecond)
 	}
+	return deltas, process(deltas, isInInitialList)
+}
+
+func (f *RealFIFO) popLocked() Deltas {
+	item := f.items[0]
+	// The underlying array still exists and references this object, so the object will not be garbage collected unless we zero the reference.
+	f.items[0] = Delta{}
+	f.items = f.items[1:]
+	if f.initialPopulationCount > 0 {
+		f.initialPopulationCount--
+	}
+	// we wrap in Deltas here to be compatible with preview Pop functions and those interpreting the return value.
+	return Deltas{item}
+}
+
+func (f *RealFIFO) popByBatchLocked() []Deltas {
+	batchSize := 0
+	unique := sets.NewString()
+	// only bundle unique items into a batch
+	for batchSize < f.batchSize && batchSize < len(f.items) {
+		if f.initialPopulationCount > 0 && batchSize >= f.initialPopulationCount {
+			break
+		}
+		id, _ := f.keyOf(f.items[batchSize])
+		if unique.Has(id) {
+			break
+		}
+		batchSize++
+		unique.Insert(id)
+	}
+	ids := f.items[0:batchSize]
+	f.items = f.items[batchSize:]
+	if f.initialPopulationCount > 0 {
+		f.initialPopulationCount -= batchSize
+	}
 
 	// we wrap in Deltas here to be compatible with preview Pop functions and those interpreting the return value.
-	err := process(Deltas{item}, isInInitialList)
-	return Deltas{item}, err
+	deltas := make([]Deltas, len(ids))
+	for i := range ids {
+		deltas[i] = Deltas{ids[i]}
+	}
+	return deltas
 }
 
 // Replace
@@ -434,12 +479,16 @@ func NewRealFIFOWithOptions(opts RealFIFOOptions) *RealFIFO {
 	if opts.KnownObjects == nil {
 		panic("coding error: knownObjects must be provided")
 	}
+	if opts.BatchSize == 0 {
+		opts.BatchSize = defaultBatchSize
+	}
 
 	f := &RealFIFO{
 		items:        make([]Delta, 0, 10),
 		keyFunc:      opts.KeyFunction,
 		knownObjects: opts.KnownObjects,
 		transformer:  opts.Transformer,
+		batchSize:    opts.BatchSize,
 	}
 
 	f.cond.L = &f.lock
