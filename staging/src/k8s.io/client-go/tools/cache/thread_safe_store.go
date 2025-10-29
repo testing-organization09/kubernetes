@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -48,6 +50,7 @@ type ThreadSafeStore interface {
 	Replace(map[string]interface{}, string)
 	Index(indexName string, obj interface{}) ([]interface{}, error)
 	IndexKeys(indexName, indexedValue string) ([]string, error)
+	RV() string
 	ListIndexFuncValues(name string) []string
 	ByIndex(indexName, indexedValue string) ([]interface{}, error)
 	GetIndexers() Indexers
@@ -227,6 +230,7 @@ type threadSafeMap struct {
 
 	// index implements the indexing functionality
 	index *storeIndex
+	rv    string
 }
 
 func (c *threadSafeMap) Add(key string, obj interface{}) {
@@ -236,6 +240,7 @@ func (c *threadSafeMap) Add(key string, obj interface{}) {
 func (c *threadSafeMap) Update(key string, obj interface{}) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	c.updateRVFromObject(obj)
 	oldObject := c.items[key]
 	c.items[key] = obj
 	c.index.updateIndices(oldObject, obj, key)
@@ -283,11 +288,35 @@ func (c *threadSafeMap) Replace(items map[string]interface{}, resourceVersion st
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.items = items
+	c.rv = ""
 
 	// rebuild any index
 	c.index.reset()
 	for key, item := range c.items {
 		c.index.updateIndices(nil, item, key)
+		c.updateRVFromObject(item)
+	}
+}
+
+func (c *threadSafeMap) updateRVFromObject(obj interface{}) {
+	meta, err := meta.Accessor(obj)
+	if err != nil {
+		return
+	}
+	rv := meta.GetResourceVersion()
+	if c.rv == "" {
+		_, err := resourceversion.CompareResourceVersion(rv, rv)
+		if err == nil {
+			c.rv = rv
+		}
+		return
+	}
+	cmp, err := resourceversion.CompareResourceVersion(c.rv, rv)
+	if err != nil {
+		return
+	}
+	if cmp < 0 {
+		c.rv = rv
 	}
 }
 
@@ -307,6 +336,13 @@ func (c *threadSafeMap) Index(indexName string, obj interface{}) ([]interface{},
 		list = append(list, c.items[storeKey])
 	}
 	return list, nil
+}
+
+// RV returns the latest resource version that the store has seen.
+func (c *threadSafeMap) RV() string {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	return c.rv
 }
 
 // ByIndex returns a list of the items whose indexed values in the given index include the given indexed value
