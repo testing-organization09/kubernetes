@@ -859,7 +859,6 @@ func TestVersionedFeatureGateFlag(t *testing.T) {
 				testAlphaGateNoVersion: false,
 				testBetaGateNoVersion:  false,
 			},
-			parseError: "cannot set feature gate TestAlpha to false, feature is PreAlpha at emulated version 1.28",
 		},
 		{
 			arg: "AllAlpha=true,TestAlphaNoVersion=false",
@@ -886,7 +885,6 @@ func TestVersionedFeatureGateFlag(t *testing.T) {
 				testAlphaGateNoVersion: false,
 				testBetaGateNoVersion:  false,
 			},
-			parseError: "cannot set feature gate TestAlpha to false, feature is PreAlpha at emulated version 1.28",
 		},
 		{
 			arg: "TestBeta=true,TestBetaNoVersion=true,TestGA=true,AllAlpha=false",
@@ -1091,16 +1089,16 @@ func TestVersionedFeatureGateOverride(t *testing.T) {
 		t.Errorf("Expected no errors when emulation version is equal to binary version.")
 	}
 
-	require.NoError(t, f.Set("TestAlpha=true,TestBeta=true"))
-	if f.Enabled(testAlphaGate) != true {
+	require.NoError(t, f.Set("TestAlpha=false,TestBeta=true"))
+	if f.Enabled(testAlphaGate) != false {
 		t.Errorf("Expected false")
 	}
 	if f.Enabled(testBetaGate) != true {
 		t.Errorf("Expected true")
 	}
 
-	require.NoError(t, f.Set("TestAlpha=false"))
-	if f.Enabled(testAlphaGate) != false {
+	require.NoError(t, f.Set("TestAlpha=true"))
+	if f.Enabled(testAlphaGate) != true {
 		t.Errorf("Expected false")
 	}
 	if f.Enabled(testBetaGate) != true {
