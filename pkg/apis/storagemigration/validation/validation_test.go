@@ -17,12 +17,16 @@ limitations under the License.
 package validation
 
 import (
+	"fmt"
 	"testing"
 
 	"k8s.io/kubernetes/pkg/apis/storagemigration"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+const dns1035ErrMsg = "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+const dns1123ErrMsg = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
 
 // TestValidateStorageVersionMigration tests the ValidateStorageVersionMigration function
 func TestValidateStorageVersionMigration(t *testing.T) {
@@ -38,9 +42,8 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupVersionResource{
+					Resource: metav1.GroupResource{
 						Group:    "non-empty",
-						Version:  "non-empty",
 						Resource: "non-empty",
 					},
 				},
@@ -54,14 +57,13 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupVersionResource{
+					Resource: metav1.GroupResource{
 						Group:    "",
-						Version:  "",
 						Resource: "",
 					},
 				},
 			},
-			errorString: "[spec.resource.resource: Required value: resource is required, spec.resource.version: Required value: version is required]",
+			errorString: "spec.resource.resource: Required value: resource is required to be set",
 		},
 		{
 			name: "when resource is empty",
@@ -70,30 +72,43 @@ func TestValidateStorageVersionMigration(t *testing.T) {
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupVersionResource{
+					Resource: metav1.GroupResource{
 						Group:    "non-empty",
-						Version:  "non-empty",
 						Resource: "",
 					},
 				},
 			},
-			errorString: "spec.resource.resource: Required value: resource is required",
+			errorString: "spec.resource.resource: Required value: resource is required to be set",
 		},
 		{
-			name: "when version is empty",
+			name: "when resource is invalid",
 			svm: &storagemigration.StorageVersionMigration{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-svm",
 				},
 				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: storagemigration.GroupVersionResource{
+					Resource: metav1.GroupResource{
 						Group:    "non-empty",
-						Version:  "",
+						Resource: ".",
+					},
+				},
+			},
+			errorString: fmt.Sprintf("spec.resource.resource: Invalid value: \".\": %s", dns1035ErrMsg),
+		},
+		{
+			name: "when group is invalid",
+			svm: &storagemigration.StorageVersionMigration{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-svm",
+				},
+				Spec: storagemigration.StorageVersionMigrationSpec{
+					Resource: metav1.GroupResource{
+						Group:    "-",
 						Resource: "non-empty",
 					},
 				},
 			},
-			errorString: "spec.resource.version: Required value: version is required",
+			errorString: fmt.Sprintf("spec.resource.group: Invalid value: \"-\": %s", dns1123ErrMsg),
 		},
 	}
 
