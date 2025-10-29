@@ -116,13 +116,6 @@ func findExtendedResourceClaim(pod *v1.Pod, resourceClaims []*resourceapi.Resour
 // that has spec.ExtendedResourceName or its implicit extended resource name
 // matching the given extended resource in that pod requests.
 //
-// It looks for the special resource claim for the pod created from prior scheduling
-// cycle. If not found, it creates the special claim with no Requests in the Spec,
-// with a temporary UID, and the specialClaimInMemName name.
-// Either way, the special claim is stored in state.claims.
-//
-// In addition, draExtendedResource is also stored in the cycle state.
-//
 // It returns the special ResourceClaim and an error status. It returns nil for both
 // if the feature is disabled or not required for the Pod.
 func (pl *DynamicResources) preFilterExtendedResources(pod *v1.Pod, logger klog.Logger, s *stateData) (*resourceapi.ResourceClaim, *fwk.Status) {
@@ -141,9 +134,9 @@ func (pl *DynamicResources) preFilterExtendedResources(pod *v1.Pod, logger klog.
 		return nil, nil
 	}
 
+	// store the device class mapping and pod scalar resources in the cycle state for use in Filter phase.
 	s.draExtendedResource.resourceToDeviceClass = deviceClassMapping
-	r := framework.NewResource(reqs)
-	s.draExtendedResource.podScalarResources = r.ScalarResources
+	s.draExtendedResource.podScalarResources = framework.NewResource(reqs).ScalarResources
 
 	resourceClaims, err := pl.draManager.ResourceClaims().List()
 	if err != nil {
@@ -161,41 +154,42 @@ func (pl *DynamicResources) preFilterExtendedResources(pod *v1.Pod, logger klog.
 	// - Kick off deallocation in the background.
 	// - Mark the pod as unschedulable. Successful deallocation will make it schedulable again.
 	extendedResourceClaim := findExtendedResourceClaim(pod, resourceClaims)
-	if extendedResourceClaim == nil {
-		// Create one special claim for all extended resources backed by DRA in the Pod.
-		// Create the ResourceClaim with pod as owner, with a generated name that uses
-		// <pod name>-extended-resources- as base. The final name will get truncated if it
-		// would be too long.
-		extendedResourceClaim = &resourceapi.ResourceClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: pod.Namespace,
-				Name:      specialClaimInMemName,
-				// fake temporary UID for use in SignalClaimPendingAllocation
-				UID:          types.UID(uuid.NewUUID()),
-				GenerateName: pod.Name + "-extended-resources-",
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion:         "v1",
-						Kind:               "Pod",
-						Name:               pod.Name,
-						UID:                pod.UID,
-						Controller:         ptr.To(true),
-						BlockOwnerDeletion: ptr.To(true),
-					},
-				},
-				Annotations: map[string]string{
-					resourceapi.ExtendedResourceClaimAnnotation: "true",
+	if extendedResourceClaim != nil {
+		return extendedResourceClaim, nil
+	}
+	// Create one special claim for all extended resources backed by DRA in the Pod.
+	// Create the ResourceClaim with pod as owner, with a generated name that uses
+	// <pod name>-extended-resources- as base. The final name will get truncated if it
+	// would be too long.
+	return &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: pod.Namespace,
+			Name:      specialClaimInMemName,
+			// fake temporary UID for use in SignalClaimPendingAllocation
+			UID:          types.UID(uuid.NewUUID()),
+			GenerateName: pod.Name + "-extended-resources-",
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         "v1",
+					Kind:               "Pod",
+					Name:               pod.Name,
+					UID:                pod.UID,
+					Controller:         ptr.To(true),
+					BlockOwnerDeletion: ptr.To(true),
 				},
 			},
-			Spec: resourceapi.ResourceClaimSpec{},
-		}
-	}
-	return extendedResourceClaim, nil
+			Annotations: map[string]string{
+				resourceapi.ExtendedResourceClaimAnnotation: "true",
+			},
+		},
+		Spec: resourceapi.ResourceClaimSpec{},
+	}, nil
 }
 
 // filterExtendedResources computes the special claim's Requests based on the
-// node's Allocatable. It returns the special claim updated to match what needs
-// to be allocated through DRA for the node or nil if nothing needs to be allocated.
+// node's Allocatable. It returns:
+// - nil if nothing needs to be allocated, all the extended resources are satisfied by device plugin, or
+// - the special claim updated to match what needs to be allocated through DRA for the node
 //
 // It returns an error when the pod's extended resource requests cannot be allocated
 // from node's Allocatable, nor matching any device class's explicit or implicit
@@ -226,16 +220,16 @@ func (pl *DynamicResources) filterExtendedResources(state *stateData, pod *v1.Po
 
 		allocatable, okScalar := nodeInfo.GetAllocatable().GetScalarResources()[rName]
 		_, okDynamic := state.draExtendedResource.resourceToDeviceClass[rName]
-		if okDynamic {
-			if allocatable > 0 {
-				// node provides the resource via device plugin
-				extendedResources[rName] = 0
-			} else {
-				// node needs to provide the resource via DRA
-				extendedResources[rName] = rQuant
-				hasExtendedResource = true
-			}
-		} else if !okScalar {
+
+		switch {
+		case okDynamic && allocatable > 0:
+			// node provides the resource via device plugin
+			extendedResources[rName] = 0
+		case okDynamic && allocatable == 0:
+			// node needs to provide the resource via DRA
+			extendedResources[rName] = rQuant
+			hasExtendedResource = true
+		case !okScalar:
 			// has request neither provided by device plugin, nor backed by DRA,
 			// hence the pod does not fit the node.
 			return nil, statusUnschedulable(logger, "cannot fit resource", "pod", klog.KObj(pod), "node", klog.KObj(nodeInfo.Node()), "resource", rName)
@@ -253,10 +247,6 @@ func (pl *DynamicResources) filterExtendedResources(state *stateData, pod *v1.Po
 		return nil, nil
 	}
 
-	// Each node needs its own, potentially different variant of the claim.
-	nodeExtendedResourceClaim := extendedResourceClaim.DeepCopy()
-	nodeExtendedResourceClaim.Spec.Devices.Requests = createDeviceRequests(pod, extendedResources, state.draExtendedResource.resourceToDeviceClass)
-
 	if extendedResourceClaim.Status.Allocation != nil {
 		// If it is already allocated, then we cannot simply allocate it again.
 		//
@@ -265,6 +255,9 @@ func (pl *DynamicResources) filterExtendedResources(state *stateData, pod *v1.Po
 		return nil, nil
 	}
 
+	// Each node needs its own, potentially different variant of the claim.
+	nodeExtendedResourceClaim := extendedResourceClaim.DeepCopy()
+	nodeExtendedResourceClaim.Spec.Devices.Requests = createDeviceRequests(pod, extendedResources, state.draExtendedResource.resourceToDeviceClass)
 	return nodeExtendedResourceClaim, nil
 }
 
@@ -285,6 +278,29 @@ func createDeviceRequests(pod *v1.Pod, extendedResources map[v1.ResourceName]int
 	// supported separately.
 	containers := slices.Clone(pod.Spec.InitContainers)
 	containers = append(containers, pod.Spec.Containers...)
+
+	// store the sorted index of resource requests in each container
+	containerResourceIndices := make([]map[v1.ResourceName]int, len(containers))
+	getResourceIndex := func(containerIdx int, resourceName v1.ResourceName) int {
+		if containerResourceIndices[containerIdx] != nil {
+			return containerResourceIndices[containerIdx][resourceName]
+		}
+
+		c := containers[containerIdx]
+		keys := make([]string, 0, len(c.Resources.Requests))
+		for k := range c.Resources.Requests {
+			keys = append(keys, k.String())
+		}
+		slice.SortStrings(keys)
+
+		containerResourceIndices[containerIdx] = make(map[v1.ResourceName]int, len(keys))
+		for j, keyStr := range keys {
+			containerResourceIndices[containerIdx][v1.ResourceName(keyStr)] = j
+		}
+
+		return containerResourceIndices[containerIdx][resourceName]
+	}
+
 	for r := range extendedResources {
 		for i, c := range containers {
 			creqs := c.Resources.Requests
@@ -305,28 +321,12 @@ func createDeviceRequests(pod *v1.Pod, extendedResources map[v1.ResourceName]int
 			if !ok || className == "" {
 				continue
 			}
-			keys := make([]string, 0, len(creqs))
-			for k := range creqs {
-				keys = append(keys, k.String())
-			}
-			// resource requests in a container is a map, their names must
-			// be sorted to determine the resource's index order.
-			slice.SortStrings(keys)
-			ridx := 0
-			for j := range keys {
-				if keys[j] == r.String() {
-					ridx = j
-					break
-				}
-			}
 			// i is the index of the container if the list of initContainers + containers.
-			// ridx is the index of the extended resource request in the sorted all requests in the container.
-			// crq is the quantity of the extended resource request.
 			deviceRequests = append(deviceRequests,
 				resourceapi.DeviceRequest{
-					Name: fmt.Sprintf("container-%d-request-%d", i, ridx), // need to be container name index - extended resource name index
+					Name: fmt.Sprintf("container-%d-request-%d", i, getResourceIndex(i, r)),
 					Exactly: &resourceapi.ExactDeviceRequest{
-						DeviceClassName: className, // map external resource name -> device class name
+						DeviceClassName: className,
 						AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
 						Count:           crq,
 					},

@@ -142,8 +142,8 @@ type nodeAllocation struct {
 	// allocationResults has the allocation results, matching the order of
 	// claims which had to be allocated.
 	allocationResults []resourceapi.AllocationResult
-	// extendedResourceClaim has the special claim for extended resource backed by DRA
-	// created during Filter for the nodes.
+	// extendedResourceClaim is the node specific claim for extended resource backed by DRA
+	// created during Filter phase for the node.
 	extendedResourceClaim *resourceapi.ResourceClaim
 }
 
@@ -418,6 +418,8 @@ func (pl *DynamicResources) PreFilter(ctx context.Context, state fwk.CycleState,
 	if status != nil {
 		return nil, status
 	}
+	// The extendedResourceClaim is stored in state.claims could be an in-memory claim or a claim from prior scheduling cycle.
+	// It is used to track and allocate resources in Filter extension point.
 	claims := newClaimStore(userClaims, extendedResourceClaim)
 
 	// This check covers user and extended ResourceClaim.
@@ -455,7 +457,7 @@ func (pl *DynamicResources) PreFilter(ctx context.Context, state fwk.CycleState,
 			}
 
 			// Continue without validating the special claim for extended resource backed by DRA.
-			// For the claim template, it is not allocated yet at this point, and it does not have a spec.
+			// For the claim if it is in-memory object, it is not allocated yet at this point, and it does not have a spec.
 			// For the claim from prior scheduling cycle, leave it to Filter Phase to validate.
 			if claim == extendedResourceClaim {
 				continue
@@ -674,14 +676,13 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 		}
 
 		// Check which claims need to be allocated.
-		//
-		// This replaces the special ResourceClaim for extended resources with one
-		// matching the node.
 		claimsToAllocate := make([]*resourceapi.ResourceClaim, 0, state.claims.len())
 		extendedResourceClaim := state.claims.extendedResourceClaim()
 		for _, claim := range state.claims.toAllocate() {
 			if claim == extendedResourceClaim && nodeExtendedResourceClaim != nil {
-				claim = nodeExtendedResourceClaim
+				// replace the special in-memory extended resource claim with the node-specific claim for allocator to work on.
+				claimsToAllocate = append(claimsToAllocate, nodeExtendedResourceClaim)
+				continue
 			}
 			claimsToAllocate = append(claimsToAllocate, claim)
 		}
