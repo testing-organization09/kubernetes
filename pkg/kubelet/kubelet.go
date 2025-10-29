@@ -3273,3 +3273,34 @@ func (kl *Kubelet) fastStaticPodsRegistration(ctx context.Context) {
 func (kl *Kubelet) SetPodWatchCondition(podUID types.UID, conditionKey string, condition pleg.WatchCondition) {
 	kl.pleg.SetPodWatchCondition(podUID, conditionKey, condition)
 }
+
+// OnPodSandboxReady is the callback implementation invoked by the container runtime after
+// all three requirements (sandbox, networking, volumes) are ready to immediately update
+// the `PodReadyToStartContainers` pod status condition to `True`.
+// This method implements the RuntimeHelper interface.
+// Ref: https://github.com/kubernetes/kubernetes/issues/134460
+func (kl *Kubelet) OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.PodReadyToStartContainersCondition) {
+		return nil
+	}
+
+	logger := klog.FromContext(ctx)
+	klog.V(3).InfoS("OnPodSandboxReady callback invoked", "pod", klog.KObj(pod), "podUID", pod.UID)
+
+	podStatus, err := kl.containerRuntime.GetPodStatus(ctx, pod.UID, pod.Name, pod.Namespace)
+	if err != nil {
+		klog.V(2).InfoS("Failed to get pod status after sandbox creation", "pod", klog.KObj(pod), "err", err)
+		return err
+	}
+
+	apiPodStatus := kl.generateAPIPodStatus(pod, podStatus, false)
+
+	kl.statusManager.SetPodStatus(logger, pod, apiPodStatus)
+
+	klog.V(3).InfoS("Successfully updated PodReadyToStartContainers condition after sandbox creation",
+		"pod", klog.KObj(pod),
+		"podUID", pod.UID,
+		"podIP", apiPodStatus.PodIP)
+
+	return nil
+}
