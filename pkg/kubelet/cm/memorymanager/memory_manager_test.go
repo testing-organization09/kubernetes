@@ -113,6 +113,10 @@ func (p *mockPolicy) GetPodTopologyHints(context.Context, state.State, *v1.Pod) 
 	return nil
 }
 
+func (p *mockPolicy) AllocatePod(ctx context.Context, s state.State, pod *v1.Pod, hint topologymanager.TopologyHint) error {
+	return p.err
+}
+
 // GetAllocatableMemory returns the amount of allocatable memory for each NUMA node
 func (p *mockPolicy) GetAllocatableMemory(context.Context, state.State) []state.Block {
 	return []state.Block{}

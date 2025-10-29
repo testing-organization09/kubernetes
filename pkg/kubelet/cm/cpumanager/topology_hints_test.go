@@ -68,6 +68,7 @@ func returnMachineInfo() cadvisorapi.MachineInfo {
 }
 
 type containerOptions struct {
+	name          string
 	request       string
 	limit         string
 	restartPolicy v1.ContainerRestartPolicy

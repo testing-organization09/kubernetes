@@ -77,6 +77,10 @@ func (p *bestEffortPolicy) GetTopologyHints(ctx context.Context, s state.State, 
 	return p.static.GetTopologyHints(ctx, s, pod, container)
 }
 
+func (p *bestEffortPolicy) AllocatePod(ctx context.Context, s state.State, pod *v1.Pod, hint topologymanager.TopologyHint) error {
+	return p.static.AllocatePod(ctx, s, pod, hint)
+}
+
 func (p *bestEffortPolicy) GetAllocatableMemory(ctx context.Context, s state.State) []state.Block {
 	return p.static.GetAllocatableMemory(ctx, s)
 }

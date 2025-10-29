@@ -43,6 +43,8 @@ type Policy interface {
 	// and is consulted to achieve NUMA aware resource alignment among this
 	// and other resource controllers.
 	GetPodTopologyHints(ctx context.Context, s state.State, pod *v1.Pod) map[string][]topologymanager.TopologyHint
+	// AllocatePod is called to trigger the allocation of memory to a pod-level resources pod.
+	AllocatePod(ctx context.Context, s state.State, pod *v1.Pod, hint topologymanager.TopologyHint) error
 	// GetAllocatableMemory returns the amount of allocatable memory for each NUMA node
 	GetAllocatableMemory(ctx context.Context, s state.State) []state.Block
 }

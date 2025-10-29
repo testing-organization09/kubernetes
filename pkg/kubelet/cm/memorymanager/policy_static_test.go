@@ -19,6 +19,7 @@ package memorymanager
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"testing"
 
 	cadvisorapi "github.com/google/cadvisor/info/v1"
@@ -26,7 +27,9 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager/state"
@@ -4130,7 +4133,8 @@ func Test_getPodRequestedResources(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-			actual, err := getPodRequestedResources(tc.pod)
+			_, tCtx := ktesting.NewTestContext(t)
+			actual, err := getPodRequestedResources(tCtx, tc.pod)
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
@@ -4212,6 +4216,288 @@ func Test_isAffinityViolatingNUMAAllocations(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			if isAffinityViolatingNUMAAllocations(tc.machineState, tc.topologyHint.NUMANodeAffinity) != tc.isViolationExpected {
 				t.Errorf("isAffinityViolatingNUMAAllocations with affinity %v expected to return %t, got %t", tc.topologyHint.NUMANodeAffinity.GetBits(), tc.isViolationExpected, !tc.isViolationExpected)
+			}
+		})
+	}
+}
+
+type containerOptions struct {
+	name          string
+	request       string
+	limit         string
+	restartPolicy *v1.ContainerRestartPolicy
+}
+
+type podOption func(*v1.Pod)
+
+func withPodResources(memRequest, memLimit string) podOption {
+	return func(pod *v1.Pod) {
+		pod.Spec.Resources = &v1.ResourceRequirements{
+			Requests: v1.ResourceList{
+				v1.ResourceMemory: resource.MustParse(memRequest),
+			},
+			Limits: v1.ResourceList{
+				v1.ResourceMemory: resource.MustParse(memLimit),
+			},
+		}
+	}
+}
+
+func makeMultiContainerPodWithOptions(initContainers, appContainers []*containerOptions, podOptions ...podOption) *v1.Pod {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod",
+			UID:  "podUID",
+		},
+		Spec: v1.PodSpec{
+			InitContainers: []v1.Container{},
+			Containers:     []v1.Container{},
+		},
+	}
+
+	for i, opts := range initContainers {
+		container := v1.Container{
+			Name: "initContainer-" + strconv.Itoa(i),
+		}
+		if opts.request != "" {
+			container.Resources = v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse(opts.request),
+					v1.ResourceCPU:    resource.MustParse("1"),
+				},
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse(opts.limit),
+					v1.ResourceCPU:    resource.MustParse("1"),
+				},
+			}
+		}
+		if opts.restartPolicy != nil {
+			container.RestartPolicy = opts.restartPolicy
+		}
+		pod.Spec.InitContainers = append(pod.Spec.InitContainers, container)
+	}
+
+	for i, opts := range appContainers {
+		container := v1.Container{
+			Name: "appContainer-" + strconv.Itoa(i),
+		}
+		if opts.request != "" {
+			container.Resources = v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse(opts.request),
+					v1.ResourceCPU:    resource.MustParse("1"),
+				},
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse(opts.limit),
+					v1.ResourceCPU:    resource.MustParse("1"),
+				},
+			}
+		}
+		pod.Spec.Containers = append(pod.Spec.Containers, container)
+	}
+
+	for _, fn := range podOptions {
+		fn(pod)
+	}
+
+	return pod
+}
+
+func makeMultiContainerPodWithOptionsAndPodLevelResources(podLevelMemory string, initContainers, appContainers []*containerOptions) *v1.Pod {
+	return makeMultiContainerPodWithOptions(initContainers, appContainers, withPodResources(podLevelMemory, podLevelMemory))
+}
+
+func TestValidatePodScopeResources(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+	testCases := []struct {
+		name        string
+		pod         *v1.Pod
+		expectedErr error
+		scope       string
+		features    map[featuregate.Feature]bool
+	}{
+		{
+			name: "Valid: Pod-level != Guaranteed containers, has podSharedPool containers, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{},
+				[]*containerOptions{
+					{name: "c1", request: "1Gi", limit: "1Gi"},
+					{name: "c2"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Valid: Only Guaranteed containers, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{},
+				[]*containerOptions{
+					{name: "c1", request: "1Gi", limit: "1Gi"},
+					{name: "c2", request: "1Gi", limit: "1Gi"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Valid: Only podSharedPool containers, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{},
+				[]*containerOptions{
+					{name: "c1"},
+					{name: "c2"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Failure: Pod-level == Guaranteed containers, has podSharedPool containers, PLR: Enabled, PLRM: Disabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"5Gi",
+				[]*containerOptions{},
+				[]*containerOptions{
+					{name: "c1", request: "2Gi", limit: "2Gi"},
+					{name: "c2", request: "3Gi", limit: "3Gi"},
+					{name: "c3"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: false},
+		},
+		{
+			name: "Failure: Pod-level == Guaranteed containers, has podSharedPool containers, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"5Gi",
+				[]*containerOptions{},
+				[]*containerOptions{
+					{name: "c1", request: "2Gi", limit: "2Gi"},
+					{name: "c2", request: "3Gi", limit: "3Gi"},
+					{name: "c3"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: fmt.Errorf("pod rejected, sum of exclusive container memory requests equals pod budget, leaving no memory for shared containers"),
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Valid: Pod-level resources with standard and restartable init containers, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{
+					{name: "init-c1", request: "1Gi", limit: "1Gi"},
+					{name: "restartable-init-c1", request: "1Gi", limit: "1Gi", restartPolicy: &containerRestartPolicyAlways},
+				},
+				[]*containerOptions{
+					{name: "c1"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Valid: Pod-level resources equal init and standard container resources, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{
+					{name: "restartable-init-c1", request: "2Gi", limit: "2Gi", restartPolicy: &containerRestartPolicyAlways},
+				},
+				[]*containerOptions{
+					{name: "c1", request: "2Gi", limit: "2Gi"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Failure: Pod-level resources with shared standard init container and no available pool, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{
+					{name: "init-c1"},
+					{name: "restartable-init-c1", request: "2Gi", limit: "2Gi", restartPolicy: &containerRestartPolicyAlways},
+				},
+				[]*containerOptions{},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: fmt.Errorf("pod rejected, pod has shared init containers but no memory available for them"),
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Failure: Pod-level == Restartable guaranteed init containers, has podSharedPool containers, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{
+					{name: "restartable-init-c1", request: "2Gi", limit: "2Gi", restartPolicy: &containerRestartPolicyAlways},
+					{name: "restartable-init-c2", restartPolicy: &containerRestartPolicyAlways},
+				},
+				[]*containerOptions{},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: fmt.Errorf("pod rejected, sum of exclusive container memory requests equals pod budget, leaving no memory for shared containers"),
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+		{
+			name: "Valid: Pod-level resources with only restartable init container, PLR: Enabled, PLRM: Enabled",
+			pod: makeMultiContainerPodWithOptionsAndPodLevelResources(
+				"2Gi",
+				[]*containerOptions{
+					{name: "restartable-init-c", request: "1Gi", limit: "1Gi", restartPolicy: &containerRestartPolicyAlways},
+				},
+				[]*containerOptions{
+					{name: "c1", request: "1Gi", limit: "1Gi"},
+				},
+			),
+			scope:       topologymanager.PodTopologyScope,
+			expectedErr: nil,
+			features:    map[featuregate.Feature]bool{features.PodLevelResources: true, features.PodLevelResourceManagers: true},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for feature, enabled := range tc.features {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, feature, enabled)
+			}
+
+			_, tCtx := ktesting.NewTestContext(t)
+			machineInfo := &cadvisorapi.MachineInfo{
+				Topology: []cadvisorapi.Node{
+					{
+						Id:     0,
+						Memory: 8 * gb,
+					},
+				},
+			}
+			systemReserved := systemReservedMemory{
+				0: map[v1.ResourceName]uint64{
+					v1.ResourceMemory: 256 * mb,
+				},
+			}
+			policy, err := NewPolicyStatic(tCtx, machineInfo, systemReserved, topologymanager.NewFakeManagerWithScope(tc.scope))
+			if err != nil {
+				t.Fatalf("NewPolicyStatic() failed: %v", err)
+			}
+
+			err = policy.(*staticPolicy).validatePodScopeResources(tCtx, tc.pod)
+			if tc.expectedErr != nil {
+				if err == nil {
+					t.Errorf("Expected error %q, got nil", tc.expectedErr.Error())
+				} else if err.Error() != tc.expectedErr.Error() {
+					t.Errorf("Expected error %q, got %q", tc.expectedErr.Error(), err.Error())
+				}
+			} else if err != nil {
+				t.Errorf("Unexpected error: %v", err)
 			}
 		})
 	}
