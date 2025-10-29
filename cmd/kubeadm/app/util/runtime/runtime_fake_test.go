@@ -25,6 +25,10 @@ import (
 )
 
 type fakeImpl struct {
+	runtimeConfigReturns struct {
+		res *v1.RuntimeConfigResponse
+		err error
+	}
 	imageStatusReturns struct {
 		res *v1.ImageStatusResponse
 		err error
@@ -126,6 +130,18 @@ func (fake *fakeImpl) RemovePodSandboxReturns(res error) {
 	fake.removePodSandboxReturns = struct {
 		res error
 	}{res}
+}
+
+func (fake *fakeImpl) RuntimeConfig(context.Context, cri.RuntimeService) (*v1.RuntimeConfigResponse, error) {
+	fakeReturns := fake.runtimeConfigReturns
+	return fakeReturns.res, fakeReturns.err
+}
+
+func (fake *fakeImpl) RuntimeConfigReturns(res *v1.RuntimeConfigResponse, err error) {
+	fake.runtimeConfigReturns = struct {
+		res *v1.RuntimeConfigResponse
+		err error
+	}{res, err}
 }
 
 func (fake *fakeImpl) Status(context.Context, cri.RuntimeService, bool) (*v1.StatusResponse, error) {

@@ -23,6 +23,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	errorsutil "k8s.io/apimachinery/pkg/util/errors"
 	criapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -51,6 +53,7 @@ type ContainerRuntime interface {
 	PullImagesInParallel(images []string, ifNotPresent bool) error
 	ImageExists(image string) bool
 	SandboxImage() (string, error)
+	IsRuntimeConfigImplemented() (bool, error)
 }
 
 // CRIRuntime is a struct that interfaces with the CRI
@@ -313,4 +316,19 @@ func (runtime *CRIRuntime) SandboxImage() (string, error) {
 	}
 
 	return c.SandboxImage, nil
+}
+
+// IsRuntimeConfigImplemented checks if the container runtime supports the RuntimeConfig gRPC method
+func (runtime *CRIRuntime) IsRuntimeConfigImplemented() (bool, error) {
+	ctx, cancel := defaultContext()
+	defer cancel()
+	_, err := runtime.impl.RuntimeConfig(ctx, runtime.runtimeService)
+	if err != nil {
+		s, ok := status.FromError(err)
+		if !ok || s.Code() != codes.Unimplemented {
+			return false, errors.Wrap(err, "failed to call RuntimeConfig gRPC method")
+		}
+		return false, nil
+	}
+	return true, nil
 }
